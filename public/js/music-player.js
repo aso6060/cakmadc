@@ -178,7 +178,24 @@ export class MusicPlayer {
   }
 
   _stopYouTube() {
-    this._sendYtCmd({ cmd: 'stop' });
+    this.ytPendingCmd = null;
+    this.ytReady = false;
+    this.ytLastTime = 0;
+    this.ytLastDur = 0;
+    this.ytLastState = -1;
+    // Destroy YouTube iframe/player completely when stopped or switching to audio-only -> frees 100% of YouTube RAM immediately!
+    if (this.ytIframe) {
+      try { this.ytIframe.src = 'about:blank'; } catch {}
+      try { this.ytIframe.remove(); } catch {}
+      this.ytIframe = null;
+    }
+    if (this.ytPlayer) {
+      try { this.ytPlayer.stopVideo(); } catch {}
+      try { this.ytPlayer.destroy(); } catch {}
+      this.ytPlayer = null;
+      this.ytLoadingApi = false;
+    }
+    if (this.ytHostEl) this.ytHostEl.replaceChildren();
   }
 
   _ensureYouTubePlayer() {
@@ -211,6 +228,9 @@ export class MusicPlayer {
           modestbranding: 1,
           playsinline: 1,
           enablejsapi: 1,
+          iv_load_policy: 3,
+          fs: 0,
+          vq: 'small',
           origin: window.location.origin,
         },
         events: {
@@ -282,9 +302,9 @@ export class MusicPlayer {
       if (cmdObj.cmd === 'load') {
         if (typeof cmdObj.volume === 'number') this.ytPlayer.setVolume(cmdObj.volume);
         if (cmdObj.autoplay) {
-          this.ytPlayer.loadVideoById({ videoId: cmdObj.videoId, startSeconds: Math.max(0, Number(cmdObj.startSeconds) || 0) });
+          this.ytPlayer.loadVideoById({ videoId: cmdObj.videoId, startSeconds: Math.max(0, Number(cmdObj.startSeconds) || 0), suggestedQuality: 'small' });
         } else {
-          this.ytPlayer.cueVideoById({ videoId: cmdObj.videoId, startSeconds: Math.max(0, Number(cmdObj.startSeconds) || 0) });
+          this.ytPlayer.cueVideoById({ videoId: cmdObj.videoId, startSeconds: Math.max(0, Number(cmdObj.startSeconds) || 0), suggestedQuality: 'small' });
         }
       } else if (cmdObj.cmd === 'play') {
         this.ytPlayer.playVideo();

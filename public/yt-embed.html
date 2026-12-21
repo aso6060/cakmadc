@@ -51,9 +51,9 @@
           expectedVideoId = msg.videoId || null;
           if (typeof msg.volume === 'number') player.setVolume(msg.volume);
           if (msg.autoplay) {
-            player.loadVideoById({ videoId: msg.videoId, startSeconds: Math.max(0, Number(msg.startSeconds) || 0) });
+            player.loadVideoById({ videoId: msg.videoId, startSeconds: Math.max(0, Number(msg.startSeconds) || 0), suggestedQuality: 'small' });
           } else {
-            player.cueVideoById({ videoId: msg.videoId, startSeconds: Math.max(0, Number(msg.startSeconds) || 0) });
+            player.cueVideoById({ videoId: msg.videoId, startSeconds: Math.max(0, Number(msg.startSeconds) || 0), suggestedQuality: 'small' });
           }
         } else if (msg.cmd === 'play') {
           player.playVideo();
@@ -88,6 +88,9 @@
           modestbranding: 1,
           playsinline: 1,
           enablejsapi: 1,
+          iv_load_policy: 3,
+          fs: 0,
+          vq: 'small',
           origin: origin,
         },
         events: {
