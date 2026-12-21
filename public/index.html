@@ -4,8 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ÇakmaDC</title>
-  <link rel="icon" type="image/svg+xml" href="/logo.svg?v=9" />
-  <link rel="stylesheet" href="/css/style.css?v=9" />
+  <link rel="icon" type="image/svg+xml" href="/logo.svg?v=10" />
+  <link rel="stylesheet" href="/css/style.css?v=10" />
 </head>
 <body>
   <div id="desktop-titlebar" class="desktop-titlebar hidden" data-tauri-drag-region>
@@ -240,11 +240,64 @@
         <button type="button" id="autoplay-unlock-btn" class="autoplay-banner hidden">🔊 Tarayıcı sesi engelledi — Sesi açmak için tıkla</button>
         <div id="ptt-hint-banner" class="ptt-hint-banner hidden">Bas-Konuş aktif: Konuşmak için <kbd id="ptt-hint-key">V</kbd> tuşuna basılı tut</div>
 
+        <!-- VISIBLE MUSIC BOT PANEL (YouTube IFrame + HTML Audio + Queue) -->
+        <section id="music-panel" class="music-panel hidden" aria-label="Müzik Botu">
+          <div class="music-main-row">
+            <div id="music-yt-wrap" class="music-yt-wrap">
+              <div id="music-yt-host" class="music-yt-host"></div>
+              <div id="music-audio-badge" class="music-audio-badge hidden">📻</div>
+            </div>
+            <div class="music-info-col">
+              <div class="music-top-line">
+                <span class="music-bot-pill">MÜZİK BOTU</span>
+                <span id="music-source-badge" class="music-src-badge">YouTube</span>
+                <span id="music-status-badge" class="music-status-badge">Çalıyor</span>
+                <span id="music-ad-badge" class="music-ad-badge hidden">Reklam</span>
+              </div>
+              <div id="music-title" class="music-title">Parça yükleniyor...</div>
+              <div id="music-meta" class="music-meta"></div>
+              <div class="music-progress-row">
+                <span id="music-time-cur" class="music-time">0:00</span>
+                <div class="music-progress-track"><div id="music-progress-fill" class="music-progress-fill"></div></div>
+                <span id="music-time-dur" class="music-time">0:00</span>
+              </div>
+              <div class="music-controls-row">
+                <button type="button" id="btn-music-toggle" class="btn btn-secondary btn-xs">Duraklat</button>
+                <button type="button" id="btn-music-skip" class="btn btn-secondary btn-xs">Geç</button>
+                <button type="button" id="btn-music-wrong" class="btn btn-ghost btn-xs hidden" title="Yeni arama yapmadan sonraki sonuca geç">Yanlış şarkı</button>
+                <button type="button" id="btn-music-queue" class="btn btn-ghost btn-xs">Sıra (0)</button>
+                <button type="button" id="btn-music-stop" class="btn btn-danger btn-xs">Dur</button>
+                <div class="music-vol-box" title="Sadece senin için müzik sesi">
+                  <span class="music-vol-ico">🔊</span>
+                  <input id="music-vol-slider" type="range" min="0" max="100" step="1" value="45" />
+                  <span id="music-vol-val" class="music-time">45%</span>
+                </div>
+              </div>
+            </div>
+          </div>
+          <div id="music-queue-wrap" class="music-queue-wrap hidden">
+            <div class="music-queue-head">
+              <span>SIRADAKİ PARÇALAR</span>
+              <button type="button" id="btn-music-queue-close" class="text-link">Gizle</button>
+            </div>
+            <div id="music-queue-list" class="music-queue-list"></div>
+          </div>
+        </section>
+
         <div id="chat-drop-wrap" class="chat-drop-wrap">
           <div id="chat-messages" class="chat-messages">
             <div class="chat-empty">Sohbete hoş geldin. Soldan bir ses kanalına tıklayıp konuşabilir, buradan mesaj, resim veya dosya paylaşabilirsin.</div>
           </div>
           <div id="chat-drop-overlay" class="chat-drop-overlay hidden">Dosyayı buraya bırak — sohbete gönder</div>
+        </div>
+
+        <!-- /ara 5-RESULT PICKER -->
+        <div id="music-search-panel" class="music-search-panel hidden">
+          <div class="music-search-head">
+            <span id="music-search-title">Arama Sonuçları</span>
+            <button type="button" id="music-search-close" class="icon-btn-tiny">&times;</button>
+          </div>
+          <div id="music-search-list" class="music-search-list"></div>
         </div>
 
         <form id="chat-form" class="chat-form">
@@ -698,6 +751,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=9"></script>
+  <script type="module" src="/js/app.js?v=10"></script>
 </body>
 </html>

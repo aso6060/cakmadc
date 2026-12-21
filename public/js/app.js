@@ -1,5 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=9';
-import { WebRTCMesh } from './webrtc.js?v=9';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=10';
+import { WebRTCMesh } from './webrtc.js?v=10';
+import { MusicPlayer } from './music-player.js?v=10';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -249,6 +250,7 @@ const savedSettings = {
 const savedPeerVolumes = loadJson(STORAGE_PEER_VOLS, {});
 
 const audioEngine = new AudioEngine(savedSettings);
+let musicPlayer = null;
 let mesh = null;
 let ws = null;
 let wsPingTimer = null;
@@ -306,7 +308,11 @@ const state = {
   localScreenStream: null,
   previewCamStream: null,
   serverPingMs: null,
+  serverClockOffsetMs: 0,
   pingSamples: [],
+  musicBots: [],
+  musicState: null,
+  musicQueueOpen: false,
   members: new Map(),
   relayVideoStreams: new Map(),
   watchingPeerId: null,
@@ -369,6 +375,17 @@ const els = {
   streamChatToggleBtn: $('stream-chat-toggle-btn'), streamFsBtn: $('stream-fullscreen-btn'), streamHideBtn: $('stream-hide-btn'),
   streamVideoWrap: $('stream-video-wrap'), streamVideo: $('stream-video'), streamCanvas: $('stream-canvas'), streamLoading: $('stream-loading'),
   autoplayBtn: $('autoplay-unlock-btn'), pttBanner: $('ptt-hint-banner'), pttKey: $('ptt-hint-key'),
+  musicPanel: $('music-panel'), musicYtWrap: $('music-yt-wrap'), musicYtHost: $('music-yt-host'),
+  musicAudioBadge: $('music-audio-badge'), musicSrcBadge: $('music-source-badge'),
+  musicStatusBadge: $('music-status-badge'), musicAdBadge: $('music-ad-badge'),
+  musicTitle: $('music-title'), musicMeta: $('music-meta'),
+  musicTimeCur: $('music-time-cur'), musicTimeDur: $('music-time-dur'), musicProgFill: $('music-progress-fill'),
+  btnMusicToggle: $('btn-music-toggle'), btnMusicSkip: $('btn-music-skip'),
+  btnMusicWrong: $('btn-music-wrong'), btnMusicQueue: $('btn-music-queue'), btnMusicStop: $('btn-music-stop'),
+  musicVolSlider: $('music-vol-slider'), musicVolVal: $('music-vol-val'),
+  musicQueueWrap: $('music-queue-wrap'), btnMusicQueueClose: $('btn-music-queue-close'), musicQueueList: $('music-queue-list'),
+  musicSearchPanel: $('music-search-panel'), musicSearchTitle: $('music-search-title'),
+  musicSearchClose: $('music-search-close'), musicSearchList: $('music-search-list'),
   chatDropWrap: $('chat-drop-wrap'), chatDropOverlay: $('chat-drop-overlay'),
   chatMsgs: $('chat-messages'), chatForm: $('chat-form'), chatIn: $('chat-input'),
   chatFileBtn: $('chat-file-btn'), chatFileIn: $('chat-file-input'),
@@ -1097,9 +1114,42 @@ function renderChannels() {
     });
     block.appendChild(row);
 
-    if (inCh.length > 0) {
+    const chBot = state.musicBots.find((b) => b.channelId === ch.id);
+    if (inCh.length > 0 || chBot) {
       const wrap = document.createElement('div');
       wrap.className = 'channel-members';
+      if (chBot) {
+        const br = document.createElement('div');
+        br.className = `ch-member-row music-bot-row${chBot.status === 'playing' ? ' speaking' : ''}`;
+        br.title = `Müzik Botu • ${chBot.title} (${chBot.status === 'paused' ? 'Duraklatıldı' : 'Çalıyor'})`;
+        const bLeft = document.createElement('div');
+        bLeft.className = 'ch-member-left';
+        const bAv = document.createElement('div');
+        bAv.className = 'avatar-circle ch-member-avatar';
+        bAv.style.background = 'linear-gradient(135deg,#7c6eff,#2dd4a7)';
+        bAv.innerHTML = '<span class="avatar-initials" style="font-size:11px;">♫</span>';
+        const bNm = document.createElement('span');
+        bNm.className = 'ch-member-name';
+        bNm.textContent = 'Müzik Botu';
+        bLeft.append(bAv, bNm);
+        const bBadges = document.createElement('div');
+        bBadges.className = 'ch-member-badges';
+        const bTag = document.createElement('span');
+        bTag.className = 'ch-bot-badge';
+        bTag.textContent = 'BOT';
+        bBadges.appendChild(bTag);
+        br.append(bLeft, bBadges);
+        br.addEventListener('click', (e) => {
+          e.stopPropagation();
+          if (state.activeChannelId !== ch.id) {
+            joinVoiceChannel(ch.id);
+          } else if (state.musicState?.current) {
+            state.musicQueueOpen = !state.musicQueueOpen;
+            renderMusicPanel();
+          }
+        });
+        wrap.appendChild(br);
+      }
       for (const m of inCh) {
         const mr = document.createElement('div');
         mr.className = `ch-member-row${m.speaking ? ' speaking' : ''}`;
@@ -1399,6 +1449,7 @@ async function joinVoiceChannel(channelId) {
   audioEngine.setMeterActive(true);
 
   if (mesh) mesh.closeAll();
+  stopLocalMusic();
   audioEngine.clearAllRelayAudio();
   state.relayVideoStreams.clear();
   state.streamWatcherCount = 0;
@@ -1435,6 +1486,7 @@ function leaveVoiceChannel(playSfx = true) {
   state.streamWatcherCount = 0;
   stopWatchingStream(false);
   if (mesh) mesh.closeAll();
+  stopLocalMusic();
   audioEngine.clearAllRelayAudio();
   state.relayVideoStreams.clear();
   state.streamWatcherCount = 0;
@@ -1456,10 +1508,223 @@ function leaveVoiceChannel(playSfx = true) {
   if (me) { me.channelId = null; me.camOn = false; me.screenOn = false; me.speaking = false; }
   state.activeChannelId = null;
   state.speaking = false;
+  stopLocalMusic();
   updateControlsUI();
   updatePingUI();
   renderMembers();
   renderStreamStage();
+}
+
+// ===================== MUSIC BOT UI, SYNC & COMMANDS =====================
+function formatDurationSec(sec) {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${m}:${String(r).padStart(2, '0')}`;
+}
+
+function formatViewsTr(n) {
+  const v = Number(n) || 0;
+  if (v >= 1_000_000) return `${(v / 1_000_000).toFixed(1)} Mn izlenme`;
+  if (v >= 1_000) return `${Math.round(v / 1_000)} B izlenme`;
+  return v > 0 ? `${v} izlenme` : '';
+}
+
+function initMusicPlayer() {
+  if (musicPlayer) return;
+  musicPlayer = new MusicPlayer({
+    ytHostEl: els.musicYtHost,
+    serverBase: SERVER_URL,
+    getServerNow: () => Date.now() + state.serverClockOffsetMs,
+    onEnded: (instanceId) => {
+      if (state.connectedServer && state.activeChannelId) {
+        wsSend({ type: 'music-track-ended', instanceId });
+      }
+    },
+    onError: (instanceId, code) => {
+      if (state.connectedServer && state.activeChannelId) {
+        wsSend({ type: 'music-track-error', instanceId, code });
+      }
+    },
+    onDuration: (instanceId, durationSec) => {
+      if (state.connectedServer && state.activeChannelId) {
+        wsSend({ type: 'music-duration', instanceId, durationSec });
+      }
+    },
+    onTimeUpdate: (curSec, durSec, isAd) => {
+      els.musicAdBadge.classList.toggle('hidden', !isAd);
+      const live = Boolean(state.musicState?.current?.isLive);
+      if (live) {
+        els.musicTimeCur.textContent = 'CANLI';
+        els.musicTimeDur.textContent = '∞';
+        els.musicProgFill.style.width = '100%';
+      } else {
+        els.musicTimeCur.textContent = formatDurationSec(curSec);
+        els.musicTimeDur.textContent = durSec > 0 ? formatDurationSec(durSec) : '--:--';
+        const pct = durSec > 0 ? Math.max(0, Math.min(100, (curSec / durSec) * 100)) : 0;
+        els.musicProgFill.style.width = `${pct.toFixed(1)}%`;
+      }
+    },
+  });
+  const initVol = musicPlayer.getVolume();
+  els.musicVolSlider.value = String(initVol);
+  els.musicVolVal.textContent = `${initVol}%`;
+}
+
+function stopLocalMusic() {
+  state.musicState = null;
+  state.musicQueueOpen = false;
+  els.musicSearchPanel.classList.add('hidden');
+  musicPlayer?.stopAll();
+  renderMusicPanel();
+}
+
+function renderMusicPanel() {
+  const ms = state.musicState;
+  const active = Boolean(state.activeChannelId && ms && ms.status !== 'idle' && ms.current);
+  els.musicPanel.classList.toggle('hidden', !active);
+  if (!active) return;
+
+  const cur = ms.current;
+  const isYt = cur.source === 'youtube';
+  els.musicYtWrap.classList.toggle('audio-only', !isYt);
+  els.musicYtHost.classList.toggle('hidden', !isYt);
+  els.musicAudioBadge.classList.toggle('hidden', isYt);
+  els.musicAudioBadge.textContent = cur.source === 'radio' ? '📻' : '🎵';
+
+  els.musicSrcBadge.textContent = cur.source === 'youtube' ? 'YouTube' : cur.source === 'radio' ? 'Radyo' : 'Ses Dosyası';
+  els.musicStatusBadge.textContent = ms.status === 'paused' ? 'Duraklatıldı' : 'Çalıyor';
+  els.musicStatusBadge.classList.toggle('paused', ms.status === 'paused');
+  els.musicTitle.textContent = cur.title || 'Parça';
+  const parts = [];
+  if (cur.channel) parts.push(cur.channel);
+  if (cur.viewCount > 0) parts.push(formatViewsTr(cur.viewCount));
+  if (cur.requestedBy) parts.push(`İsteyen: ${cur.requestedBy}`);
+  els.musicMeta.textContent = parts.join(' • ');
+
+  els.btnMusicToggle.textContent = ms.status === 'paused' ? 'Devam Et' : 'Duraklat';
+  els.btnMusicWrong.classList.toggle('hidden', !cur.hasNextCandidate);
+  const qLen = Array.isArray(ms.queue) ? ms.queue.length : 0;
+  els.btnMusicQueue.textContent = `Sıra (${qLen})`;
+
+  els.musicQueueWrap.classList.toggle('hidden', !state.musicQueueOpen);
+  if (state.musicQueueOpen) {
+    if (qLen === 0) {
+      els.musicQueueList.innerHTML = '<div class="muted-small">Sırada bekleyen parça yok.</div>';
+    } else {
+      const frag = document.createDocumentFragment();
+      ms.queue.forEach((item, idx) => {
+        const row = document.createElement('div');
+        row.className = 'music-queue-item';
+        const left = document.createElement('span');
+        left.className = 'music-queue-item-title';
+        left.textContent = `${idx + 1}. ${item.title}`;
+        const right = document.createElement('span');
+        right.className = 'music-time';
+        right.textContent = item.isLive ? 'CANLI' : (item.durationSec > 0 ? formatDurationSec(item.durationSec) : '');
+        row.append(left, right);
+        frag.appendChild(row);
+      });
+      els.musicQueueList.replaceChildren(frag);
+    }
+  }
+}
+
+function renderMusicSearchResults(query, results, fromCache) {
+  els.musicSearchTitle.textContent = `"${query}" için ilk ${results.length} sonuç${fromCache ? ' (önbellek)' : ''}`;
+  const frag = document.createDocumentFragment();
+  for (const item of results) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'music-search-row';
+    const img = document.createElement('img');
+    img.className = 'music-search-thumb';
+    img.src = item.thumbnail || '';
+    img.alt = '';
+    const meta = document.createElement('div');
+    meta.className = 'music-search-meta';
+    const name = document.createElement('span');
+    name.className = 'music-search-name';
+    name.textContent = item.title;
+    const sub = document.createElement('span');
+    sub.className = 'music-search-sub';
+    const subParts = [item.channel, item.durationSec > 0 ? formatDurationSec(item.durationSec) : '', formatViewsTr(item.viewCount)].filter(Boolean);
+    sub.textContent = subParts.join(' • ');
+    meta.append(name, sub);
+    btn.append(img, meta);
+    btn.addEventListener('click', () => {
+      els.musicSearchPanel.classList.add('hidden');
+      wsSend({ type: 'music-pick', item });
+    });
+    frag.appendChild(btn);
+  }
+  els.musicSearchList.replaceChildren(frag);
+  els.musicSearchPanel.classList.remove('hidden');
+}
+
+function handleMusicSlashCommand(rawText) {
+  const trimmed = rawText.trim();
+  if (!trimmed.startsWith('/')) return false;
+  const sp = trimmed.indexOf(' ');
+  const cmdRaw = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
+  const arg = sp === -1 ? '' : trimmed.slice(sp + 1).trim();
+
+  if (cmdRaw === '/ses') {
+    const val = Number(arg);
+    if (!arg || !Number.isFinite(val) || val < 0 || val > 100) {
+      showToast('Kullanım: /ses 0-100 (sadece senin için müzik sesi)', 'error');
+      return true;
+    }
+    initMusicPlayer();
+    const applied = musicPlayer.setVolume(val);
+    els.musicVolSlider.value = String(applied);
+    els.musicVolVal.textContent = `${applied}%`;
+    showToast(`Müzik sesi %${applied} (sadece senin için)`, 'success');
+    return true;
+  }
+
+  if (cmdRaw === '/çal' || cmdRaw === '/cal') {
+    if (!arg) { showToast('Kullanım: /çal <şarkı adı veya link>', 'error'); return true; }
+    wsSend({ type: 'music-play', query: arg });
+    return true;
+  }
+  if (cmdRaw === '/ara') {
+    if (!arg) { showToast('Kullanım: /ara <şarkı adı>', 'error'); return true; }
+    wsSend({ type: 'music-search', query: arg });
+    return true;
+  }
+  if (cmdRaw === '/radyo') {
+    wsSend({ type: 'music-radio', query: arg });
+    return true;
+  }
+  if (cmdRaw === '/duraklat') {
+    wsSend({ type: 'music-pause' });
+    return true;
+  }
+  if (cmdRaw === '/devam') {
+    wsSend({ type: 'music-resume' });
+    return true;
+  }
+  if (cmdRaw === '/geç' || cmdRaw === '/gec') {
+    wsSend({ type: 'music-skip' });
+    return true;
+  }
+  if (cmdRaw === '/sıra' || cmdRaw === '/sira') {
+    if (!state.musicState || !state.musicState.current) {
+      showToast('Bu ses odasında çalan veya sırada bekleyen parça yok');
+      return true;
+    }
+    state.musicQueueOpen = true;
+    renderMusicPanel();
+    const qLen = state.musicState.queue?.length || 0;
+    showToast(`Çalan: ${state.musicState.current.title} • Sırada ${qLen} parça`);
+    return true;
+  }
+  if (cmdRaw === '/dur') {
+    wsSend({ type: 'music-stop' });
+    return true;
+  }
+  return false;
 }
 
 async function registerFirstTime() {
@@ -1653,11 +1918,35 @@ function openWs() {
 
     if (msg.type === 'pong') {
       const sample = Math.max(1, Date.now() - msg.t);
+      if (typeof msg.serverNow === 'number') {
+        const estOffset = msg.serverNow - (Date.now() - sample / 2);
+        state.serverClockOffsetMs = state.pingSamples.length === 0
+          ? estOffset
+          : Math.round(state.serverClockOffsetMs * 0.7 + estOffset * 0.3);
+      }
       state.pingSamples.push(sample);
       if (state.pingSamples.length > 3) state.pingSamples.shift();
       const sorted = [...state.pingSamples].sort((a, b) => a - b);
       state.serverPingMs = sorted[Math.floor(sorted.length / 2)];
       updatePingUI();
+    } else if (msg.type === 'music-state') {
+      if (typeof msg.serverNow === 'number') {
+        state.serverClockOffsetMs = Math.round(msg.serverNow - Date.now());
+      }
+      if (msg.channelId !== state.activeChannelId) return;
+      state.musicState = msg;
+      initMusicPlayer();
+      musicPlayer.applyRoomState(msg);
+      renderMusicPanel();
+    } else if (msg.type === 'music-bots-updated') {
+      if (msg.serverId === state.groupId) {
+        state.musicBots = Array.isArray(msg.bots) ? msg.bots : [];
+        renderChannels();
+      }
+    } else if (msg.type === 'music-search-results') {
+      renderMusicSearchResults(msg.query || '', msg.results || [], Boolean(msg.fromCache));
+    } else if (msg.type === 'music-notice') {
+      if (msg.message) showToast(msg.message);
     } else if (msg.type === 'error') {
       showToast(msg.message || 'Hata', 'error');
     } else if (msg.type === 'no-servers') {
@@ -1696,6 +1985,8 @@ function openWs() {
       state.textChannels = Array.isArray(msg.textChannels) ? msg.textChannels : [];
       state.activeTextChannelId = msg.activeTextChannelId || state.textChannels[0]?.id || 'genel';
       state.channels = msg.channels || [];
+      state.musicBots = Array.isArray(msg.musicBots) ? msg.musicBots : [];
+      if (typeof msg.serverNow === 'number') state.serverClockOffsetMs = Math.round(msg.serverNow - Date.now());
       state.maxPeersPerChannel = msg.maxPeersPerChannel || 12;
       state.members.clear();
       state.relayVideoStreams.clear();
@@ -3051,9 +3342,36 @@ function bindEvents() {
     e.preventDefault();
     const t = els.chatIn.value.trim();
     if (!t) return;
+    if (handleMusicSlashCommand(t)) {
+      els.chatIn.value = '';
+      return;
+    }
     wsSend({ type: 'chat', channelId: state.activeTextChannelId || 'genel', text: t });
     els.chatIn.value = '';
   });
+
+  // Music panel controls
+  els.btnMusicToggle.addEventListener('click', () => {
+    if (!state.musicState) return;
+    wsSend({ type: state.musicState.status === 'paused' ? 'music-resume' : 'music-pause' });
+  });
+  els.btnMusicSkip.addEventListener('click', () => wsSend({ type: 'music-skip' }));
+  els.btnMusicWrong.addEventListener('click', () => wsSend({ type: 'music-wrong' }));
+  els.btnMusicStop.addEventListener('click', () => wsSend({ type: 'music-stop' }));
+  els.btnMusicQueue.addEventListener('click', () => {
+    state.musicQueueOpen = !state.musicQueueOpen;
+    renderMusicPanel();
+  });
+  els.btnMusicQueueClose.addEventListener('click', () => {
+    state.musicQueueOpen = false;
+    renderMusicPanel();
+  });
+  els.musicVolSlider.addEventListener('input', () => {
+    initMusicPlayer();
+    const v = musicPlayer.setVolume(Number(els.musicVolSlider.value));
+    els.musicVolVal.textContent = `${v}%`;
+  });
+  els.musicSearchClose.addEventListener('click', () => els.musicSearchPanel.classList.add('hidden'));
 
   // User right-click menu controls
   els.ctxVolSlider.addEventListener('input', () => applyContextPeerVolume(Number(els.ctxVolSlider.value)));
@@ -3114,6 +3432,7 @@ function bindEvents() {
       return;
     }
     if (e.key === 'Escape') {
+      if (!els.musicSearchPanel.classList.contains('hidden')) { els.musicSearchPanel.classList.add('hidden'); return; }
       if (!els.confirmModal.classList.contains('hidden')) { closeConfirmModal(false); return; }
       if (!els.cropModal.classList.contains('hidden')) { closeImageCropper(null); return; }
       if (!els.lightbox.classList.contains('hidden')) { closeLightbox(); return; }

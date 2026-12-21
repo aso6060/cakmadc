@@ -1,3 +1,5 @@
+.env
+.env.*
 backups/
 sunucu-yukle/
 src-tauri/target/

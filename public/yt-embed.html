@@ -1,0 +1,120 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="referrer" content="strict-origin-when-cross-origin" />
+  <title>ÇakmaDC YouTube Player</title>
+  <style>
+    html, body { margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden; background: #000; }
+    #yt-root { width: 100%; height: 100%; }
+  </style>
+</head>
+<body>
+  <div id="yt-root"></div>
+  <script>
+    let player = null;
+    let ready = false;
+    let pendingCmd = null;
+    let expectedVideoId = null;
+    let pollTimer = null;
+
+    function post(payload) {
+      try { window.parent.postMessage({ __cakmaYt: true, ...payload }, '*'); } catch {}
+    }
+
+    function detectAd() {
+      if (!player || !ready || !expectedVideoId) return false;
+      try {
+        const vd = typeof player.getVideoData === 'function' ? player.getVideoData() : null;
+        if (vd && vd.video_id && vd.video_id !== expectedVideoId) return true;
+      } catch {}
+      return false;
+    }
+
+    function startPolling() {
+      if (pollTimer) return;
+      pollTimer = setInterval(() => {
+        if (!player || !ready) return;
+        try {
+          const st = typeof player.getPlayerState === 'function' ? player.getPlayerState() : -1;
+          const cur = typeof player.getCurrentTime === 'function' ? Number(player.getCurrentTime()) || 0 : 0;
+          const dur = typeof player.getDuration === 'function' ? Number(player.getDuration()) || 0 : 0;
+          post({ event: 'tick', state: st, currentTime: cur, duration: dur, isAd: detectAd() });
+        } catch {}
+      }, 500);
+    }
+
+    function applyCmd(msg) {
+      if (!player || !ready) { pendingCmd = msg; return; }
+      try {
+        if (msg.cmd === 'load') {
+          expectedVideoId = msg.videoId || null;
+          if (typeof msg.volume === 'number') player.setVolume(msg.volume);
+          if (msg.autoplay) {
+            player.loadVideoById({ videoId: msg.videoId, startSeconds: Math.max(0, Number(msg.startSeconds) || 0) });
+          } else {
+            player.cueVideoById({ videoId: msg.videoId, startSeconds: Math.max(0, Number(msg.startSeconds) || 0) });
+          }
+        } else if (msg.cmd === 'play') {
+          player.playVideo();
+        } else if (msg.cmd === 'pause') {
+          player.pauseVideo();
+        } else if (msg.cmd === 'seek') {
+          if (!detectAd()) player.seekTo(Math.max(0, Number(msg.seconds) || 0), true);
+        } else if (msg.cmd === 'volume') {
+          player.setVolume(Math.max(0, Math.min(100, Number(msg.volume) || 0)));
+        } else if (msg.cmd === 'stop') {
+          expectedVideoId = null;
+          player.stopVideo();
+        }
+      } catch {}
+    }
+
+    window.addEventListener('message', (ev) => {
+      const msg = ev.data;
+      if (!msg || !msg.__cakmaYtCtrl) return;
+      applyCmd(msg);
+    });
+
+    window.onYouTubeIframeAPIReady = function () {
+      const origin = window.location.origin && /^https?:\/\//i.test(window.location.origin) ? window.location.origin : undefined;
+      player = new YT.Player('yt-root', {
+        width: '100%',
+        height: '100%',
+        playerVars: {
+          autoplay: 1,
+          controls: 1,
+          rel: 0,
+          modestbranding: 1,
+          playsinline: 1,
+          enablejsapi: 1,
+          origin: origin,
+        },
+        events: {
+          onReady: () => {
+            ready = true;
+            startPolling();
+            post({ event: 'ready' });
+            if (pendingCmd) {
+              const c = pendingCmd;
+              pendingCmd = null;
+              applyCmd(c);
+            }
+          },
+          onStateChange: (ev) => {
+            const dur = typeof player.getDuration === 'function' ? Number(player.getDuration()) || 0 : 0;
+            post({ event: 'state', state: ev.data, duration: dur, isAd: detectAd() });
+          },
+          onError: (ev) => {
+            post({ event: 'error', code: ev.data });
+          },
+        },
+      });
+    };
+
+    const s = document.createElement('script');
+    s.src = 'https://www.youtube.com/iframe_api';
+    document.head.appendChild(s);
+  </script>
+</body>
+</html>
