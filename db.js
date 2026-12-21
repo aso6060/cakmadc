@@ -176,6 +176,20 @@ const MIGRATIONS = [
       db.prepare("UPDATE roles SET permissions = ? WHERE id LIKE '%:member'").run(PERM_MEMBER_DEFAULT);
     },
   },
+  {
+    version: 3,
+    name: 'channel_date_and_membership_indexes',
+    up(db) {
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_messages_srv_ch_created
+          ON messages(server_id, channel_id, created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_memberships_user
+          ON memberships(user_id);
+        CREATE INDEX IF NOT EXISTS idx_attachments_server
+          ON attachments(server_id);
+      `);
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
