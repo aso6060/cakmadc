@@ -1,0 +1,634 @@
+use serde::Serialize;
+use std::collections::HashMap;
+use std::io::Write;
+use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
+use std::path::PathBuf;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
+};
+use std::time::Instant;
+use tauri::{
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+    AppHandle, Emitter, Manager, State, WindowEvent,
+};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tokio::io::{AsyncBufReadExt, BufReader};
+
+const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47629";
+
+struct CloseToTray(Arc<AtomicBool>);
+struct CpuTracker(Mutex<HashMap<u32, (u64, Instant)>>);
+struct PendingInvite(Mutex<Option<String>>);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ProcessMetric {
+    pid: u32,
+    name: String,
+    role: String,
+    ram_mb: f64,
+    cpu_pct: f64,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ResourceSnapshot {
+    total_ram_mb: f64,
+    total_cpu_pct: f64,
+    logical_cores: usize,
+    process_count: usize,
+    processes: Vec<ProcessMetric>,
+}
+
+fn parse_invite_from_arg(arg: &str) -> Option<String> {
+    let lower = arg.trim().to_lowercase();
+    let rest = if lower.starts_with("cakmadc://") {
+        &arg.trim()["cakmadc://".len()..]
+    } else if lower.starts_with("çakmadc://") {
+        &arg.trim()["çakmadc://".len()..]
+    } else {
+        return None;
+    };
+    let clean = rest.trim_matches('/');
+    let parts: Vec<&str> = clean.split('/').filter(|s| !s.is_empty()).collect();
+    let code = if parts.len() >= 2 && (parts[0].eq_ignore_ascii_case("davet") || parts[0].eq_ignore_ascii_case("invite")) {
+        parts[1]
+    } else if parts.len() == 1 {
+        parts[0]
+    } else {
+        return None;
+    };
+    let safe: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').take(32).collect();
+    if safe.len() >= 4 { Some(safe) } else { None }
+}
+
+fn find_invite_in_args() -> Option<String> {
+    for arg in std::env::args().skip(1) {
+        if let Some(code) = parse_invite_from_arg(&arg) {
+            return Some(code);
+        }
+    }
+    None
+}
+
+fn session_file_path() -> Result<PathBuf, String> {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("com.sesegel.desktop");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("session.dpapi"))
+}
+
+#[cfg(windows)]
+mod win_native {
+    use super::{ProcessMetric, ResourceSnapshot};
+    use std::collections::{HashMap, HashSet};
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use std::time::Instant;
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const INVALID_HANDLE_VALUE: isize = -1;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_VM_COUNTERS: u32 = 3;
+    const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
+    const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
+    const HKEY_CURRENT_USER: isize = -2147483647_i32 as isize;
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+
+    #[repr(C)]
+    struct DataBlob {
+        cb_data: u32,
+        pb_data: *mut u8,
+    }
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[repr(C)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+
+    #[repr(C)]
+    struct VmCountersEx2 {
+        peak_virtual_size: usize,
+        virtual_size: usize,
+        page_fault_count: u32,
+        _pad0: u32,
+        peak_working_set_size: usize,
+        working_set_size: usize,
+        quota_peak_paged_pool_usage: usize,
+        quota_paged_pool_usage: usize,
+        quota_peak_non_paged_pool_usage: usize,
+        quota_non_paged_pool_usage: usize,
+        pagefile_usage: usize,
+        peak_pagefile_usage: usize,
+        private_usage: usize,
+        private_working_set_size: usize,
+        shared_commit_usage: usize,
+    }
+
+    #[repr(C)]
+    struct UnicodeString {
+        length: u16,
+        maximum_length: u16,
+        _pad: u32,
+        buffer: *const u16,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(h_process: isize, min: usize, max: usize) -> i32;
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> isize;
+        fn GetProcessTimes(h_process: isize, cr: *mut FileTime, ex: *mut FileTime, kr: *mut FileTime, us: *mut FileTime) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+        fn LocalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtQueryInformationProcess(h: isize, cls: u32, buf: *mut c_void, len: u32, ret_len: *mut u32) -> i32;
+    }
+
+    #[link(name = "crypt32")]
+    extern "system" {
+        fn CryptProtectData(
+            data_in: *const DataBlob,
+            sz_data_descr: *const u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *const c_void,
+            dw_flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+        fn CryptUnprotectData(
+            data_in: *const DataBlob,
+            ppsz_data_descr: *mut *mut u16,
+            optional_entropy: *const DataBlob,
+            reserved: *mut c_void,
+            prompt_struct: *const c_void,
+            dw_flags: u32,
+            data_out: *mut DataBlob,
+        ) -> i32;
+    }
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            h_key: isize,
+            lp_sub_key: *const u16,
+            reserved: u32,
+            lp_class: *const u16,
+            dw_options: u32,
+            sam_desired: u32,
+            lp_security_attributes: *const c_void,
+            phk_result: *mut isize,
+            lpdw_disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            h_key: isize,
+            lp_value_name: *const u16,
+            reserved: u32,
+            dw_type: u32,
+            lp_data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(h_key: isize) -> i32;
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    pub fn dpapi_encrypt(plain: &[u8]) -> Result<Vec<u8>, String> {
+        let mut copy = plain.to_vec();
+        let in_blob = DataBlob { cb_data: copy.len() as u32, pb_data: copy.as_mut_ptr() };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: null_mut() };
+        let desc = to_wide("CakmaDC Session");
+        let ok = unsafe {
+            CryptProtectData(&in_blob, desc.as_ptr(), null(), null_mut(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out_blob)
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI şifreleme başarısız".into());
+        }
+        let result = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() };
+        unsafe { LocalFree(out_blob.pb_data as *mut c_void) };
+        Ok(result)
+    }
+
+    pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, String> {
+        let mut copy = cipher.to_vec();
+        let in_blob = DataBlob { cb_data: copy.len() as u32, pb_data: copy.as_mut_ptr() };
+        let mut out_blob = DataBlob { cb_data: 0, pb_data: null_mut() };
+        let ok = unsafe {
+            CryptUnprotectData(&in_blob, null_mut(), null(), null_mut(), null(), CRYPTPROTECT_UI_FORBIDDEN, &mut out_blob)
+        };
+        if ok == 0 || out_blob.pb_data.is_null() {
+            return Err("DPAPI çözme başarısız".into());
+        }
+        let result = unsafe { std::slice::from_raw_parts(out_blob.pb_data, out_blob.cb_data as usize).to_vec() };
+        unsafe { LocalFree(out_blob.pb_data as *mut c_void) };
+        Ok(result)
+    }
+
+    fn register_single_scheme(scheme: &str, exe_path: &str) {
+        let base_key = to_wide(&format!(r"Software\Classes\{scheme}"));
+        let cmd_key = to_wide(&format!(r"Software\Classes\{scheme}\shell\open\command"));
+        let mut hk: isize = 0;
+        let mut disp: u32 = 0;
+        unsafe {
+            if RegCreateKeyExW(HKEY_CURRENT_USER, base_key.as_ptr(), 0, null(), 0, KEY_WRITE, null(), &mut hk, &mut disp) == 0 {
+                let title = to_wide("URL:ÇakmaDC Davet Protokolü");
+                let _ = RegSetValueExW(hk, null(), 0, REG_SZ, title.as_ptr() as *const u8, (title.len() * 2) as u32);
+                let url_proto = to_wide("URL Protocol");
+                let empty = to_wide("");
+                let _ = RegSetValueExW(hk, url_proto.as_ptr(), 0, REG_SZ, empty.as_ptr() as *const u8, (empty.len() * 2) as u32);
+                let _ = RegCloseKey(hk);
+            }
+            if RegCreateKeyExW(HKEY_CURRENT_USER, cmd_key.as_ptr(), 0, null(), 0, KEY_WRITE, null(), &mut hk, &mut disp) == 0 {
+                let cmd = to_wide(&format!("\"{exe_path}\" \"%1\""));
+                let _ = RegSetValueExW(hk, null(), 0, REG_SZ, cmd.as_ptr() as *const u8, (cmd.len() * 2) as u32);
+                let _ = RegCloseKey(hk);
+            }
+        }
+    }
+
+    pub fn register_custom_protocols() {
+        if let Ok(exe) = std::env::current_exe() {
+            if let Some(s) = exe.to_str() {
+                register_single_scheme("cakmadc", s);
+                register_single_scheme("çakmadc", s);
+            }
+        }
+    }
+
+    pub fn trim_working_set() {
+        unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+    }
+
+    fn ft_to_u64(ft: &FileTime) -> u64 { ((ft.high as u64) << 32) | (ft.low as u64) }
+
+    fn query_cmd_line(h: isize) -> String {
+        let mut buf = vec![0u8; 8192];
+        let mut ret_len: u32 = 0;
+        let status = unsafe {
+            NtQueryInformationProcess(h, PROCESS_COMMAND_LINE_INFORMATION, buf.as_mut_ptr() as *mut c_void, buf.len() as u32, &mut ret_len)
+        };
+        if status != 0 { return String::new(); }
+        let us = unsafe { &*(buf.as_ptr() as *const UnicodeString) };
+        if us.buffer.is_null() || us.length == 0 { return String::new(); }
+        let slice = unsafe { std::slice::from_raw_parts(us.buffer, (us.length / 2) as usize) };
+        String::from_utf16_lossy(slice)
+    }
+
+    fn classify_role(pid: u32, self_pid: u32, name: &str, cmd: &str) -> String {
+        if pid == self_pid { return "ÇakmaDC (Ana Süreç)".into(); }
+        let lower = cmd.to_lowercase();
+        if lower.contains("--type=renderer") { "WebView2: Arayüz (Renderer)".into() }
+        else if lower.contains("--type=gpu-process") { "WebView2: GPU İşlemi".into() }
+        else if lower.contains("audio.mojom.audioservice") { "WebView2: Ses Servisi".into() }
+        else if lower.contains("network.mojom.networkservice") { "WebView2: Ağ Servisi".into() }
+        else if lower.contains("storage.mojom.storageservice") { "WebView2: Depolama Servisi".into() }
+        else if lower.contains("video_capture.mojom.videocaptureservice") { "WebView2: Video Servisi".into() }
+        else if lower.contains("--type=crashpad-handler") { "WebView2: Hata Yakalayıcı".into() }
+        else if lower.contains("--type=utility") { "WebView2: Yardımcı Süreç".into() }
+        else if name.to_lowercase().contains("msedgewebview2") { "WebView2: Manager".into() }
+        else { name.to_string() }
+    }
+
+    pub fn collect_snapshot(prev_cpu: &mut HashMap<u32, (u64, Instant)>) -> ResourceSnapshot {
+        let self_pid = std::process::id();
+        let logical_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
+        let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE && snap != 0 {
+                let mut pe: ProcessEntry32W = zeroed();
+                pe.dw_size = size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut pe) != 0 {
+                    loop {
+                        let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                        all_procs.push((pe.th32_process_id, pe.th32_parent_process_id, String::from_utf16_lossy(&pe.sz_exe_file[..end])));
+                        if Process32NextW(snap, &mut pe) == 0 { break; }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        let mut tree_pids: HashSet<u32> = HashSet::new();
+        tree_pids.insert(self_pid);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (pid, ppid, _) in &all_procs {
+                if tree_pids.contains(ppid) && !tree_pids.contains(pid) {
+                    tree_pids.insert(*pid);
+                    changed = true;
+                }
+            }
+        }
+        let now = Instant::now();
+        let mut metrics: Vec<ProcessMetric> = Vec::new();
+        let mut total_ram_bytes: u64 = 0;
+        let mut total_cpu_pct: f64 = 0.0;
+        for (pid, _, name) in all_procs.into_iter().filter(|(pid, _, _)| tree_pids.contains(pid)) {
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h == 0 { continue; }
+            let mut vm: VmCountersEx2 = unsafe { zeroed() };
+            let mut ret_len: u32 = 0;
+            let vm_ok = unsafe {
+                NtQueryInformationProcess(h, PROCESS_VM_COUNTERS, &mut vm as *mut VmCountersEx2 as *mut c_void, size_of::<VmCountersEx2>() as u32, &mut ret_len) == 0
+            };
+            let pws_bytes = if vm_ok { vm.private_working_set_size as u64 } else { 0 };
+            total_ram_bytes += pws_bytes;
+
+            let mut cr: FileTime = unsafe { zeroed() };
+            let mut ex: FileTime = unsafe { zeroed() };
+            let mut kr: FileTime = unsafe { zeroed() };
+            let mut us: FileTime = unsafe { zeroed() };
+            let mut cpu_pct = 0.0;
+            if unsafe { GetProcessTimes(h, &mut cr, &mut ex, &mut kr, &mut us) != 0 } {
+                let cpu_100ns = ft_to_u64(&kr).saturating_add(ft_to_u64(&us));
+                if let Some((prev_100ns, prev_ts)) = prev_cpu.get(&pid) {
+                    let dt = now.duration_since(*prev_ts).as_secs_f64();
+                    if dt > 0.05 {
+                        let dcpu_secs = cpu_100ns.saturating_sub(*prev_100ns) as f64 / 10_000_000.0;
+                        cpu_pct = ((dcpu_secs / (dt * logical_cores as f64)) * 100.0).clamp(0.0, 100.0);
+                    }
+                }
+                prev_cpu.insert(pid, (cpu_100ns, now));
+            }
+            total_cpu_pct += cpu_pct;
+            let cmd = query_cmd_line(h);
+            let role = classify_role(pid, self_pid, &name, &cmd);
+            unsafe { CloseHandle(h) };
+            metrics.push(ProcessMetric {
+                pid, name, role,
+                ram_mb: ((pws_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0,
+                cpu_pct: (cpu_pct * 10.0).round() / 10.0,
+            });
+        }
+        prev_cpu.retain(|pid, _| tree_pids.contains(pid));
+        metrics.sort_by(|a, b| b.ram_mb.partial_cmp(&a.ram_mb).unwrap_or(std::cmp::Ordering::Equal));
+        ResourceSnapshot {
+            total_ram_mb: ((total_ram_bytes as f64 / 1_048_576.0) * 10.0).round() / 10.0,
+            total_cpu_pct: (total_cpu_pct.clamp(0.0, 100.0) * 10.0).round() / 10.0,
+            logical_cores,
+            process_count: metrics.len(),
+            processes: metrics,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod win_native {
+    use super::ResourceSnapshot;
+    use std::collections::HashMap;
+    use std::time::Instant;
+    pub fn dpapi_encrypt(plain: &[u8]) -> Result<Vec<u8>, String> { Ok(plain.to_vec()) }
+    pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, String> { Ok(cipher.to_vec()) }
+    pub fn register_custom_protocols() {}
+    pub fn trim_working_set() {}
+    pub fn collect_snapshot(_prev: &mut HashMap<u32, (u64, Instant)>) -> ResourceSnapshot {
+        ResourceSnapshot { total_ram_mb: 0.0, total_cpu_pct: 0.0, logical_cores: 1, process_count: 0, processes: vec![] }
+    }
+}
+
+fn bring_to_front(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_always_on_top(true);
+        let _ = w.set_focus();
+        let _ = w.set_always_on_top(false);
+    }
+}
+
+#[tauri::command]
+fn save_secure_session(payload: String) -> Result<(), String> {
+    let path = session_file_path()?;
+    let encrypted = win_native::dpapi_encrypt(payload.as_bytes())?;
+    std::fs::write(path, encrypted).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_secure_session() -> Result<Option<String>, String> {
+    let path = session_file_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let cipher = std::fs::read(&path).map_err(|e| e.to_string())?;
+    if cipher.is_empty() {
+        return Ok(None);
+    }
+    let plain = win_native::dpapi_decrypt(&cipher)?;
+    String::from_utf8(plain).map(Some).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn clear_secure_session() -> Result<(), String> {
+    let path = session_file_path()?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn take_pending_invite(pending: State<'_, PendingInvite>) -> Option<String> {
+    pending.0.lock().unwrap().take()
+}
+
+#[tauri::command]
+fn win_minimize(window: tauri::WebviewWindow) {
+    let _ = window.minimize();
+    win_native::trim_working_set();
+}
+
+#[tauri::command]
+fn win_toggle_maximize(window: tauri::WebviewWindow) {
+    if window.is_maximized().unwrap_or(false) { let _ = window.unmaximize(); } else { let _ = window.maximize(); }
+}
+
+#[tauri::command]
+fn win_hide_to_tray(app: AppHandle, window: tauri::WebviewWindow, pref: State<'_, CloseToTray>) {
+    if pref.0.load(Ordering::Relaxed) {
+        let _ = window.hide();
+        win_native::trim_working_set();
+    } else {
+        app.exit(0);
+    }
+}
+
+#[tauri::command]
+fn set_close_to_tray(enabled: bool, pref: State<'_, CloseToTray>) {
+    pref.0.store(enabled, Ordering::Relaxed);
+}
+
+#[tauri::command]
+fn get_resource_usage(tracker: State<'_, CpuTracker>) -> ResourceSnapshot {
+    let mut guard = tracker.0.lock().unwrap();
+    win_native::collect_snapshot(&mut guard)
+}
+
+#[tauri::command]
+fn set_global_shortcuts(app: AppHandle, bindings: Vec<(String, String)>) -> Result<Vec<String>, String> {
+    let _ = app.global_shortcut().unregister_all();
+    let mut failed = Vec::new();
+    for (action, accel) in bindings {
+        let trimmed = accel.trim();
+        if trimmed.is_empty() { continue; }
+        let act = action.clone();
+        let res = app.global_shortcut().on_shortcut(trimmed, move |ah, _, ev| {
+            if ev.state() == ShortcutState::Pressed { let _ = ah.emit("global-action", &act); }
+        });
+        if res.is_err() { failed.push(action); }
+    }
+    Ok(failed)
+}
+
+pub fn run() {
+    let startup_invite = find_invite_in_args();
+
+    let instance_listener = match StdTcpListener::bind(SINGLE_INSTANCE_ADDR) {
+        Ok(l) => {
+            let _ = l.set_nonblocking(true);
+            Some(l)
+        }
+        Err(_) => {
+            if let Ok(mut stream) = StdTcpStream::connect(SINGLE_INSTANCE_ADDR) {
+                if let Some(code) = startup_invite {
+                    let _ = stream.write_all(format!("INVITE:{code}\n").as_bytes());
+                } else {
+                    let _ = stream.write_all(b"SHOW\n");
+                }
+            }
+            return;
+        }
+    };
+
+    win_native::register_custom_protocols();
+
+    let close_to_tray = Arc::new(AtomicBool::new(true));
+    let close_pref_win = close_to_tray.clone();
+
+    tauri::Builder::default()
+        .manage(CloseToTray(close_to_tray))
+        .manage(CpuTracker(Mutex::new(HashMap::new())))
+        .manage(PendingInvite(Mutex::new(startup_invite)))
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .setup(move |app| {
+            if let Some(std_l) = instance_listener {
+                let ah_inst = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(listener) = tokio::net::TcpListener::from_std(std_l) {
+                        while let Ok((sock, _)) = listener.accept().await {
+                            let mut line = String::new();
+                            let mut reader = BufReader::new(sock);
+                            let _ = reader.read_line(&mut line).await;
+                            let trimmed = line.trim();
+                            bring_to_front(&ah_inst);
+                            if let Some(code) = trimmed.strip_prefix("INVITE:") {
+                                if !code.is_empty() {
+                                    let _ = ah_inst.emit("deep-link-invite", code.to_string());
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+
+            let show = MenuItem::with_id(app, "show", "ÇakmaDC'yi Göster", true, None::<&str>)?;
+            let mute = MenuItem::with_id(app, "mute", "Mikrofon Aç/Kapat", true, None::<&str>)?;
+            let deaf = MenuItem::with_id(app, "deafen", "Sağırlaştır", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit = MenuItem::with_id(app, "quit", "Çıkış", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &sep1, &mute, &deaf, &sep2, &quit])?;
+
+            let mut tb = TrayIconBuilder::new()
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .tooltip("ÇakmaDC")
+                .on_menu_event(|ah, ev| match ev.id.as_ref() {
+                    "show" => bring_to_front(ah),
+                    "mute" => { let _ = ah.emit("global-action", "mute"); }
+                    "deafen" => { let _ = ah.emit("global-action", "deafen"); }
+                    "quit" => ah.exit(0),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, ev| match ev {
+                    TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. }
+                    | TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                        bring_to_front(tray.app_handle());
+                    }
+                    _ => {}
+                });
+            if let Some(icon) = app.default_window_icon() { tb = tb.icon(icon.clone()); }
+            let _ = tb.build(app)?;
+
+            let hm = app.handle().clone();
+            let _ = app.global_shortcut().on_shortcut(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyM), move |_, _, ev| {
+                if ev.state() == ShortcutState::Pressed { let _ = hm.emit("global-action", "mute"); }
+            });
+            let hd = app.handle().clone();
+            let _ = app.global_shortcut().on_shortcut(Shortcut::new(Some(Modifiers::CONTROL | Modifiers::SHIFT), Code::KeyD), move |_, _, ev| {
+                if ev.state() == ShortcutState::Pressed { let _ = hd.emit("global-action", "deafen"); }
+            });
+
+            if let Some(win) = app.get_webview_window("main") {
+                let wc = win.clone();
+                let ah_close = app.handle().clone();
+                win.on_window_event(move |ev| {
+                    if let WindowEvent::CloseRequested { api, .. } = ev {
+                        if close_pref_win.load(Ordering::Relaxed) {
+                            api.prevent_close();
+                            let _ = wc.hide();
+                            win_native::trim_working_set();
+                        } else {
+                            ah_close.exit(0);
+                        }
+                    }
+                });
+            }
+            win_native::trim_working_set();
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            save_secure_session,
+            load_secure_session,
+            clear_secure_session,
+            take_pending_invite,
+            win_minimize,
+            win_toggle_maximize,
+            win_hide_to_tray,
+            set_close_to_tray,
+            get_resource_usage,
+            set_global_shortcuts
+        ])
+        .run(tauri::generate_context!())
+        .expect("ÇakmaDC başlatılamadı");
+}

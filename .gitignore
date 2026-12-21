@@ -1,0 +1,7 @@
+backups/
+sunucu-yukle/
+src-tauri/target/
+node_modules/
+*.exe
+*.zip
+*.log

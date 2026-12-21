@@ -1,0 +1,703 @@
+<!DOCTYPE html>
+<html lang="tr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ÇakmaDC</title>
+  <link rel="icon" type="image/svg+xml" href="/logo.svg?v=8" />
+  <link rel="stylesheet" href="/css/style.css?v=8" />
+</head>
+<body>
+  <div id="desktop-titlebar" class="desktop-titlebar hidden" data-tauri-drag-region>
+    <div class="titlebar-left" data-tauri-drag-region>
+      <img src="/logo.svg" alt="" class="titlebar-icon" />
+      <span class="titlebar-title">ÇakmaDC</span>
+    </div>
+    <div class="titlebar-controls">
+      <button type="button" id="tb-min" class="tb-btn" title="Küçült"><svg width="11" height="11" viewBox="0 0 12 12"><rect x="1" y="5.5" width="10" height="1.2" rx="0.6" fill="currentColor"/></svg></button>
+      <button type="button" id="tb-max" class="tb-btn" title="Büyüt"><svg width="11" height="11" viewBox="0 0 12 12" fill="none"><rect x="1.6" y="1.6" width="8.8" height="8.8" rx="1.6" stroke="currentColor" stroke-width="1.2"/></svg></button>
+      <button type="button" id="tb-close" class="tb-btn tb-close" title="Tepsiye küçült"><svg width="11" height="11" viewBox="0 0 12 12" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"><line x1="2" y1="2" x2="10" y2="10"/><line x1="10" y1="2" x2="2" y2="10"/></svg></button>
+    </div>
+  </div>
+
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <div id="user-ctx-menu" class="ctx-menu hidden" role="menu">
+    <div class="ctx-head">
+      <div id="ctx-avatar" class="avatar-circle avatar-xs"></div>
+      <span id="ctx-name" class="ctx-name">Kullanıcı</span>
+    </div>
+    <div class="ctx-vol-wrap">
+      <div class="label-between">
+        <span>Kullanıcı Sesi</span>
+        <span id="ctx-vol-val" class="val-chip">100%</span>
+      </div>
+      <input id="ctx-vol-slider" type="range" min="0" max="200" step="1" value="100" />
+      <div class="ctx-quick-btns">
+        <button type="button" id="ctx-mute-btn" class="btn btn-ghost btn-xs">Sustur</button>
+        <button type="button" id="ctx-reset-btn" class="btn btn-ghost btn-xs">%100</button>
+        <button type="button" id="ctx-boost-btn" class="btn btn-ghost btn-xs">%150</button>
+      </div>
+    </div>
+    <button type="button" id="ctx-watch-btn" class="ctx-action-btn accent hidden">🔴 Yayını İzle</button>
+    <button type="button" id="ctx-kick-btn" class="ctx-action-btn danger hidden">Sunucudan At</button>
+  </div>
+
+  <div id="group-ctx-menu" class="ctx-menu hidden" role="menu">
+    <button type="button" id="gctx-copy-btn" class="ctx-action-btn">Davet Kodu / Linki</button>
+    <button type="button" id="gctx-icon-btn" class="ctx-action-btn">Sunucu İkonunu Değiştir</button>
+    <button type="button" id="gctx-remove-btn" class="ctx-action-btn danger">Sunucuyu Sil</button>
+    <input id="gctx-icon-input" type="file" accept="image/*" hidden />
+  </div>
+
+  <div id="app-shell" class="app-shell">
+    <!-- RECONNECTING / CONNECTING VIEW -->
+    <main id="reconnecting-view" class="lobby-view hidden">
+      <div class="lobby-card reconnect-card">
+        <img src="/logo.svg?v=8" alt="ÇakmaDC" class="brand-logo" />
+        <span class="stream-spinner"></span>
+        <h2 id="reconnect-title" style="margin:0;font-size:18px;">Bağlanılıyor...</h2>
+        <p id="reconnect-sub" class="muted-small" style="text-align:center;">Sunucuyla bağlantı kuruluyor, otomatik tekrar denenecek.</p>
+      </div>
+    </main>
+
+    <!-- FIRST-TIME ONLY PROFILE SETUP -->
+    <main id="lobby-view" class="lobby-view hidden">
+      <div class="lobby-card">
+        <header class="lobby-brand">
+          <img src="/logo.svg?v=8" alt="ÇakmaDC" class="brand-logo" />
+          <div class="brand-text">
+            <h1>ÇakmaDC'ye Hoş Geldin</h1>
+            <p>Sadece ilk açılışta ismini seç; oturumun şifreli olarak saklanır.</p>
+          </div>
+        </header>
+
+        <section class="lobby-profile">
+          <label class="avatar-upload" for="lobby-avatar-input" title="Fotoğraf seç">
+            <div id="lobby-avatar-preview" class="avatar-circle avatar-lg"><span class="avatar-initials">?</span></div>
+            <span class="avatar-edit-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></span>
+            <input id="lobby-avatar-input" type="file" accept="image/*" hidden />
+          </label>
+          <div class="lobby-profile-fields">
+            <label class="field-label" for="lobby-nick-input">Kullanıcı Adın</label>
+            <input id="lobby-nick-input" type="text" maxlength="24" placeholder="Adını yaz..." autocomplete="off" />
+            <div class="avatar-actions-row">
+              <button type="button" id="lobby-avatar-pick-btn" class="text-link">Fotoğraf Yükle</button>
+              <button type="button" id="lobby-avatar-clear-btn" class="text-link danger hidden">Kaldır</button>
+            </div>
+          </div>
+        </section>
+
+        <button type="button" id="join-server-btn" class="btn btn-primary btn-lg btn-full">Devam Et</button>
+      </div>
+    </main>
+
+    <!-- NO-SERVERS HUB (WHEN MEMBER OF 0 SERVERS) -->
+    <main id="no-servers-view" class="lobby-view hidden">
+      <div class="lobby-card">
+        <header class="lobby-brand">
+          <img src="/logo.svg?v=8" alt="ÇakmaDC" class="brand-logo" />
+          <div class="brand-text">
+            <h1>Henüz Bir Sunucun Yok</h1>
+            <p id="no-servers-sub">Yeni bir sunucu kur veya arkadaşının davet koduyla katıl.</p>
+          </div>
+        </header>
+        <div class="empty-hub-actions">
+          <button type="button" id="btn-hub-create" class="btn btn-primary btn-lg btn-full">Yeni Sunucu Kur</button>
+          <button type="button" id="btn-hub-join" class="btn btn-secondary btn-lg btn-full">Davet Koduyla Katıl</button>
+        </div>
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-top:4px;">
+          <span id="hub-user-label" class="muted-small"></span>
+          <button type="button" id="btn-hub-settings" class="text-link">Ayarlar / Çıkış</button>
+        </div>
+      </div>
+    </main>
+
+    <section id="server-view" class="server-view hidden">
+      <nav class="group-rail" aria-label="Gruplar">
+        <div id="group-rail-list" class="group-rail-list"></div>
+        <div class="rail-sep"></div>
+        <button type="button" id="btn-open-group-modal" class="rail-item rail-add" title="Yeni Grup Kur veya Linkle Katıl">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+        </button>
+      </nav>
+
+      <aside class="server-sidebar">
+        <div class="sidebar-server-header">
+          <div class="server-name-wrap">
+            <div id="sidebar-group-icon" class="sidebar-group-icon"></div>
+            <span id="sidebar-server-name" class="sidebar-server-name">ÇakmaDC Sunucusu</span>
+          </div>
+          <div class="sidebar-header-btns">
+            <button type="button" id="btn-rename-server" class="icon-btn-tiny hidden" title="Sunucu adını değiştir"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg></button>
+            <button type="button" id="btn-sidebar-invite" class="icon-btn-tiny accent" title="Davet oluştur / yönet"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.3"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg></button>
+            <button type="button" id="btn-delete-server" class="icon-btn-tiny danger hidden" title="Sunucuyu sil"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6M14 11v6"/></svg></button>
+          </div>
+        </div>
+
+        <form id="rename-server-form" class="inline-mini-form hidden">
+          <input id="rename-server-input" type="text" maxlength="28" placeholder="Sunucu adı..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-xs">Kaydet</button>
+        </form>
+
+        <div class="sidebar-scroll">
+          <div class="sidebar-section-head">
+            <span>YAZI KANALLARI</span>
+            <button type="button" id="btn-toggle-add-text-channel" class="icon-btn-tiny hidden" title="Yeni yazı kanalı ekle"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+          </div>
+          <form id="add-text-channel-form" class="inline-mini-form hidden">
+            <input id="add-text-channel-input" type="text" maxlength="28" placeholder="Kanal adı..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary btn-xs">Ekle</button>
+          </form>
+          <div id="text-channel-list" class="channel-list" style="margin-bottom:12px;"></div>
+
+          <div class="sidebar-section-head">
+            <span>SES KANALLARI</span>
+            <button type="button" id="btn-toggle-add-channel" class="icon-btn-tiny hidden" title="Yeni ses kanalı ekle"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg></button>
+          </div>
+
+          <form id="add-channel-form" class="inline-mini-form hidden">
+            <input id="add-channel-input" type="text" maxlength="28" placeholder="Oda adı..." autocomplete="off" />
+            <button type="submit" class="btn btn-primary btn-xs">Ekle</button>
+          </form>
+
+          <div id="channel-list" class="channel-list"></div>
+        </div>
+
+        <div id="voice-status-bar" class="voice-status-bar hidden">
+          <div class="voice-status-row">
+            <div class="voice-status-info">
+              <div class="voice-status-top">
+                <span class="voice-dot"></span>
+                <strong>Ses Bağlı</strong>
+                <span id="voice-status-ping" class="voice-ping-mini">-- ms</span>
+              </div>
+              <span id="voice-status-channel" class="voice-channel-sub">Genel Sohbet</span>
+            </div>
+            <button type="button" id="btn-disconnect-voice" class="icon-btn-tiny danger" title="Sesten çık"></button>
+          </div>
+          <div class="voice-media-row">
+            <button type="button" id="btn-camera" class="voice-media-btn" title="Kamera Aç/Kapat"></button>
+            <button type="button" id="btn-screen" class="voice-media-btn" title="Ekran Paylaş"></button>
+          </div>
+        </div>
+
+        <div class="sidebar-user-bar">
+          <button type="button" id="sidebar-profile-btn" class="sidebar-user-info" title="Profili düzenle">
+            <div id="sidebar-avatar" class="avatar-circle avatar-sm"></div>
+            <div class="sidebar-user-text">
+              <span id="sidebar-nick" class="sidebar-nick">Misafir</span>
+              <span id="sidebar-substatus" class="sidebar-substatus">Çevrimiçi</span>
+            </div>
+          </button>
+          <div class="sidebar-user-actions">
+            <button type="button" id="btn-mute" class="icon-btn-tiny" title="Mikrofon (Ctrl+Shift+M)"></button>
+            <button type="button" id="btn-deafen" class="icon-btn-tiny" title="Sağırlaştır (Ctrl+Shift+D)"></button>
+            <button type="button" id="btn-settings" class="icon-btn-tiny" title="Ses Ayarları"></button>
+          </div>
+        </div>
+      </aside>
+
+      <main class="center-main">
+        <header class="room-header">
+          <div class="header-left">
+            <span class="chat-hash">#</span>
+            <span id="header-channel-name" class="header-channel-name">genel</span>
+            <span id="active-voice-pill" class="active-voice-pill hidden"></span>
+          </div>
+          <div class="header-right">
+            <button type="button" id="copy-invite-btn" class="btn btn-invite btn-sm">Davet Et</button>
+            <div id="ping-pill" class="ping-pill good">
+              <span class="signal-bars"><i></i><i></i><i></i></span>
+              <span id="ping-text">-- ms</span>
+            </div>
+          </div>
+        </header>
+
+        <div id="stream-stage" class="stream-stage hidden">
+          <div class="stream-bar">
+            <div class="stream-bar-left">
+              <span class="stream-live-pill"><i class="live-dot"></i>CANLI</span>
+              <span id="stream-title" class="stream-title">Yayın</span>
+              <span id="stream-mode-badge" class="stream-mode-badge">HD</span>
+            </div>
+            <div class="stream-actions">
+              <button type="button" id="stream-chat-toggle-btn" class="mini-pill-btn">Sohbeti Göster</button>
+              <button type="button" id="stream-fullscreen-btn" class="mini-pill-btn">Tam Ekran</button>
+              <button type="button" id="stream-hide-btn" class="mini-pill-btn danger">Yayından Çık</button>
+            </div>
+          </div>
+          <div id="stream-video-wrap" class="stream-video-wrap">
+            <video id="stream-video" autoplay playsinline muted disablepictureinpicture></video>
+            <canvas id="stream-canvas" class="hidden"></canvas>
+            <div id="stream-loading" class="stream-loading hidden">
+              <span class="stream-spinner"></span>
+              <span>Yayın görüntüsü bekleniyor...</span>
+            </div>
+          </div>
+        </div>
+
+        <button type="button" id="autoplay-unlock-btn" class="autoplay-banner hidden">🔊 Tarayıcı sesi engelledi — Sesi açmak için tıkla</button>
+        <div id="ptt-hint-banner" class="ptt-hint-banner hidden">Bas-Konuş aktif: Konuşmak için <kbd id="ptt-hint-key">V</kbd> tuşuna basılı tut</div>
+
+        <div id="chat-drop-wrap" class="chat-drop-wrap">
+          <div id="chat-messages" class="chat-messages">
+            <div class="chat-empty">Sohbete hoş geldin. Soldan bir ses kanalına tıklayıp konuşabilir, buradan mesaj, resim veya dosya paylaşabilirsin.</div>
+          </div>
+          <div id="chat-drop-overlay" class="chat-drop-overlay hidden">Dosyayı buraya bırak — sohbete gönder</div>
+        </div>
+
+        <form id="chat-form" class="chat-form">
+          <button type="button" id="chat-file-btn" class="icon-btn" title="Dosya veya resim ekle (max 10 MB)">
+            <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"/></svg>
+          </button>
+          <input id="chat-file-input" type="file" hidden />
+          <input id="chat-input" type="text" maxlength="600" placeholder="#sohbet kanalına mesaj yaz veya resim yapıştır (Ctrl+V)..." autocomplete="off" />
+          <button type="submit" class="btn btn-primary btn-sm">Gönder</button>
+        </form>
+      </main>
+
+      <aside class="right-sidebar">
+        <div class="right-sidebar-head">
+          <span id="online-count-title">ÇEVRİMİÇİ — 1</span>
+        </div>
+        <div id="online-members-list" class="online-members-list"></div>
+      </aside>
+    </section>
+
+    <!-- IMAGE CROP MODAL -->
+    <div id="crop-modal" class="modal-backdrop crop-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2>Fotoğrafı Ayarla</h2>
+          <button type="button" id="crop-close-btn" class="icon-btn-sm">&times;</button>
+        </div>
+        <div class="modal-body crop-body">
+          <p class="helper-text" style="text-align:center;">Fotoğrafı sürükleyip kaydır, tekerlek veya çubukla yakınlaştır.</p>
+          <div class="crop-stage-wrap">
+            <canvas id="crop-canvas" width="280" height="280"></canvas>
+          </div>
+          <div class="setting-group" style="width:100%;">
+            <div class="label-between">
+              <label for="crop-zoom-slider">Yakınlaştır</label>
+              <span id="crop-zoom-val" class="val-chip">100%</span>
+            </div>
+            <input id="crop-zoom-slider" type="range" min="1" max="3" step="0.01" value="1" />
+          </div>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="crop-reset-btn" class="btn btn-ghost btn-sm">Ortala</button>
+          <div style="display:flex;gap:8px;">
+            <button type="button" id="crop-cancel-btn" class="btn btn-secondary btn-sm">İptal</button>
+            <button type="button" id="crop-apply-btn" class="btn btn-primary btn-sm">Uygula</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- IMAGE LIGHTBOX -->
+    <div id="image-lightbox" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="lightbox-card">
+        <img id="lightbox-img" src="" alt="" />
+        <div class="lightbox-bar">
+          <span id="lightbox-name" class="lightbox-name"></span>
+          <div class="lightbox-actions">
+            <a id="lightbox-dl" href="#" download class="btn btn-primary btn-xs">İndir</a>
+            <button type="button" id="lightbox-close" class="btn btn-secondary btn-xs">Kapat</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- INVITE MANAGER MODAL -->
+    <div id="invite-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2>Davet Kodları</h2>
+          <button type="button" id="close-invite-modal" class="icon-btn-sm">&times;</button>
+        </div>
+        <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
+          <p class="helper-text">Davet kodu sadece ilk katılımda gerekir; katılan üye bir daha link girmeden otomatik girer.</p>
+          <div class="invite-create-row">
+            <select id="invite-expiry-select">
+              <option value="1">1 Saat Geçerli</option>
+              <option value="24">24 Saat Geçerli</option>
+              <option value="168" selected>7 Gün Geçerli</option>
+              <option value="0">Süresiz</option>
+            </select>
+            <button type="button" id="btn-create-invite" class="btn btn-primary btn-sm">Yeni Kod Üret</button>
+          </div>
+          <div id="invite-list" class="invite-list"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- CONFIRM DANGER MODAL -->
+    <div id="confirm-modal" class="modal-backdrop crop-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2 id="confirm-title">Onay Gerekli</h2>
+          <button type="button" id="confirm-close-btn" class="icon-btn-sm">&times;</button>
+        </div>
+        <div class="modal-body">
+          <p id="confirm-message" class="muted-small" style="font-size:13.5px;color:var(--text);line-height:1.5;"></p>
+        </div>
+        <div class="modal-footer">
+          <button type="button" id="confirm-cancel-btn" class="btn btn-secondary btn-sm">İptal</button>
+          <button type="button" id="confirm-ok-btn" class="btn btn-danger btn-sm">Onayla</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- GROUP CREATE / JOIN MODAL -->
+    <div id="group-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card modal-sm">
+        <div class="modal-header">
+          <h2>Sunucu Ekle</h2>
+          <button type="button" id="close-group-modal" class="icon-btn-sm">&times;</button>
+        </div>
+        <div class="modal-tabs" id="group-modal-tabs">
+          <button type="button" class="tab-btn active" data-gtab="create">Yeni Sunucu Kur</button>
+          <button type="button" class="tab-btn" data-gtab="join">Davet Koduyla Katıl</button>
+        </div>
+        <div class="modal-body">
+          <div id="gtab-create" class="tab-panel active">
+            <div class="profile-modal-row">
+              <label class="avatar-upload" for="new-group-icon-input" title="Sunucu ikonu seç">
+                <div id="new-group-icon-preview" class="avatar-circle avatar-lg"><span class="avatar-initials">S</span></div>
+                <span class="avatar-edit-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></span>
+                <input id="new-group-icon-input" type="file" accept="image/*" hidden />
+              </label>
+              <div style="flex:1;">
+                <label class="field-label" for="new-group-name-input">Sunucu Adı</label>
+                <input id="new-group-name-input" type="text" maxlength="28" placeholder="Örn: Gece Tayfa, Valorant..." autocomplete="off" />
+                <p class="helper-text" style="margin-top:6px;">#genel yazı kanalı ve Sesli Sohbet odası hazır gelir; sunucu sahibi sen olursun.</p>
+              </div>
+            </div>
+            <button type="button" id="btn-create-group-submit" class="btn btn-primary btn-full">Sunucuyu Kur</button>
+          </div>
+
+          <div id="gtab-join" class="tab-panel">
+            <div class="setting-group">
+              <label for="join-group-link-input">Davet Kodu veya Linki</label>
+              <input id="join-group-link-input" type="text" placeholder="Örn: K7M9P2X4QR veya cakmadc://davet/..." autocomplete="off" />
+              <p class="helper-text">Sadece ilk katılımda kod girersin — üyeliğin kalıcı olur, sonraki açılışlarda doğrudan girersin.</p>
+            </div>
+            <button type="button" id="btn-join-group-submit" class="btn btn-primary btn-full">Sunucuya Katıl</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- SETTINGS MODAL -->
+    <div id="settings-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2>Ayarlar</h2>
+          <button type="button" id="close-settings-btn" class="icon-btn-sm">&times;</button>
+        </div>
+
+        <div class="modal-tabs">
+          <button type="button" class="tab-btn active" data-tab="audio">Ses</button>
+          <button type="button" class="tab-btn" data-tab="keybinds">Kısayollar</button>
+          <button type="button" class="tab-btn" data-tab="video">Video</button>
+          <button type="button" class="tab-btn" data-tab="profile">Genel</button>
+          <button type="button" id="tab-btn-resources" class="tab-btn hidden" data-tab="resources">Kaynak Kullanımı</button>
+        </div>
+
+        <div class="modal-body">
+          <div id="tab-audio" class="tab-panel active">
+            <div class="setting-grid-2">
+              <div class="setting-group">
+                <label for="set-input-device">Mikrofon</label>
+                <select id="set-input-device"></select>
+              </div>
+              <div class="setting-group">
+                <label for="set-output-device">Kulaklık / Hoparlör</label>
+                <select id="set-output-device"></select>
+              </div>
+            </div>
+
+            <div class="setting-grid-2">
+              <div class="setting-group">
+                <div class="label-between"><label for="set-input-vol">Mikrofon Seviyesi</label><span id="val-input-vol" class="val-chip">100%</span></div>
+                <input id="set-input-vol" type="range" min="0" max="200" step="1" value="100" />
+              </div>
+              <div class="setting-group">
+                <div class="label-between"><label for="set-output-vol">Genel Ses Seviyesi</label><span id="val-output-vol" class="val-chip">100%</span></div>
+                <input id="set-output-vol" type="range" min="0" max="150" step="1" value="100" />
+              </div>
+            </div>
+
+            <div class="mic-test-card">
+              <div class="mic-test-top">
+                <div>
+                  <strong>Mikrofon Testi</strong>
+                  <p class="muted-small">Sesinin karşıya nasıl gittiğini canlı dinle.</p>
+                </div>
+                <button type="button" id="btn-mic-test" class="btn btn-secondary btn-sm">Testi Başlat</button>
+              </div>
+              <div class="meter-track"><div id="mic-meter-fill" class="meter-fill"></div><div id="mic-meter-threshold" class="meter-threshold"></div></div>
+              <div class="meter-legend"><span id="mic-meter-status">Sessiz</span><span id="mic-meter-db">-70 dB</span></div>
+            </div>
+
+            <div class="setting-group">
+              <label>Gürültü Azaltma</label>
+              <div class="segmented-control" id="set-ns-mode">
+                <button type="button" data-value="off">Kapalı</button>
+                <button type="button" data-value="standard" class="active">Standart (Önerilen)</button>
+                <button type="button" data-value="aggressive">Agresif</button>
+              </div>
+              <p class="helper-text"><strong>Standart:</strong> En doğal ve net ses. <strong>Agresif:</strong> Fan/klavye sesini tamamen keser. <strong>Kapalı:</strong> Ham ses.</p>
+            </div>
+
+            <div class="setting-group">
+              <label>Konuşma Modu</label>
+              <div class="segmented-control" id="set-input-mode">
+                <button type="button" data-value="vad" class="active">Otomatik (Sesle Açıl)</button>
+                <button type="button" data-value="ptt">Bas-Konuş (Tuşla)</button>
+              </div>
+            </div>
+
+            <div id="vad-options" class="sub-card">
+              <div class="toggle-row">
+                <div>
+                  <strong>Otomatik Hassasiyet</strong>
+                  <p class="muted-small">Ortam sesine göre mikrofon eşiğini kendi ayarlar.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-vad-auto" checked /><span class="slider"></span></label>
+              </div>
+              <div id="vad-manual-wrap" class="setting-group hidden" style="margin-top: 6px;">
+                <div class="label-between"><label for="set-vad-threshold">Manuel Eşik</label><span id="val-vad-threshold" class="val-chip">-54 dB</span></div>
+                <input id="set-vad-threshold" type="range" min="-70" max="-15" step="1" value="-54" />
+              </div>
+            </div>
+
+            <div id="ptt-options" class="sub-card hidden">
+              <div class="toggle-row">
+                <div>
+                  <strong>Bas-Konuş Tuşu</strong>
+                  <p class="muted-small">Konuşmak için basılı tutacağın tuş.</p>
+                </div>
+                <button type="button" id="btn-record-ptt" class="btn btn-secondary btn-sm">Tuş: V</button>
+              </div>
+              <div class="setting-group" style="margin-top: 6px;">
+                <div class="label-between"><label for="set-ptt-release">Bırakma Gecikmesi</label><span id="val-ptt-release" class="val-chip">240 ms</span></div>
+                <input id="set-ptt-release" type="range" min="0" max="1000" step="20" value="240" />
+              </div>
+            </div>
+
+            <div class="sub-card">
+              <div class="toggle-row">
+                <div>
+                  <strong>Yankı Engelleme</strong>
+                  <p class="muted-small">Hoparlörden gelen sesin mikrofona geri dönmesini önler.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-echo" checked /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>Otomatik Ses Dengeleme (AGC)</strong>
+                  <p class="muted-small">Kısık sesleri yükseltir, bağırmada patlamayı engeller.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-agc" checked /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>Ses Efektleri</strong>
+                  <p class="muted-small">Odaya giriş/çıkış ve mikrofon aç/kapa sesleri.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-sfx" checked /><span class="slider"></span></label>
+              </div>
+              <div id="sfx-vol-wrap" class="setting-group" style="margin-top: 4px;">
+                <div class="label-between"><label for="set-sfx-vol">Ses Efekti Seviyesi</label><span id="val-sfx-vol" class="val-chip">100%</span></div>
+                <input id="set-sfx-vol" type="range" min="10" max="150" step="5" value="100" />
+              </div>
+            </div>
+
+            <div class="setting-group">
+              <label for="set-bitrate">Ses Kalitesi</label>
+              <select id="set-bitrate">
+                <option value="64">64 kbps — Düşük İnternet</option>
+                <option value="128" selected>128 kbps — Yüksek Netlik (Önerilen)</option>
+                <option value="256">256 kbps — Stüdyo / Müzik</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="tab-keybinds" class="tab-panel">
+            <p class="helper-text">Tuşa tıklayıp istediğin kısayola bas (ör. <strong>F9</strong>, <strong>Alt + M</strong> veya <strong>Ctrl + Shift + M</strong>). Atadığın tuşlar oyun oynarken bile çalışır.</p>
+            <div class="sub-card">
+              <div class="kb-row">
+                <div>
+                  <strong>Mikrofon Aç / Kapat</strong>
+                  <p class="muted-small">Mikrofonu tek tuşla sustur veya aç.</p>
+                </div>
+                <div class="kb-actions">
+                  <button type="button" class="kb-btn" data-kb="mute">Ctrl + Shift + M</button>
+                  <button type="button" class="kb-clear-btn" data-kb-clear="mute" title="Kısayolu kaldır">&times;</button>
+                </div>
+              </div>
+              <div class="kb-row">
+                <div>
+                  <strong>Sağırlaştır</strong>
+                  <p class="muted-small">Hem mikrofonu hem gelen tüm sesleri kapat.</p>
+                </div>
+                <div class="kb-actions">
+                  <button type="button" class="kb-btn" data-kb="deafen">Ctrl + Shift + D</button>
+                  <button type="button" class="kb-clear-btn" data-kb-clear="deafen" title="Kısayolu kaldır">&times;</button>
+                </div>
+              </div>
+              <div class="kb-row">
+                <div>
+                  <strong>Ses Kanalından Çık</strong>
+                  <p class="muted-small">Bulunduğun ses odasından anında ayrıl.</p>
+                </div>
+                <div class="kb-actions">
+                  <button type="button" class="kb-btn" data-kb="disconnect">Tuş Ata</button>
+                  <button type="button" class="kb-clear-btn hidden" data-kb-clear="disconnect" title="Kısayolu kaldır">&times;</button>
+                </div>
+              </div>
+              <div class="kb-row">
+                <div>
+                  <strong>Kamera Aç / Kapat</strong>
+                  <p class="muted-small">Kamerayı hızlıca aç veya kapat.</p>
+                </div>
+                <div class="kb-actions">
+                  <button type="button" class="kb-btn" data-kb="camera">Tuş Ata</button>
+                  <button type="button" class="kb-clear-btn hidden" data-kb-clear="camera" title="Kısayolu kaldır">&times;</button>
+                </div>
+              </div>
+              <div class="kb-row">
+                <div>
+                  <strong>Ekran Paylaşımı</strong>
+                  <p class="muted-small">Ekran yayınını başlat veya durdur.</p>
+                </div>
+                <div class="kb-actions">
+                  <button type="button" class="kb-btn" data-kb="screen">Tuş Ata</button>
+                  <button type="button" class="kb-clear-btn hidden" data-kb-clear="screen" title="Kısayolu kaldır">&times;</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div id="tab-video" class="tab-panel">
+            <div class="setting-grid-2">
+              <div class="setting-group">
+                <label for="set-video-device">Kamera</label>
+                <select id="set-video-device"></select>
+              </div>
+              <div class="setting-group">
+                <label for="set-video-quality">Kamera Kalitesi</label>
+                <select id="set-video-quality">
+                  <option value="480">480p (Hafif)</option>
+                  <option value="720" selected>720p HD (Önerilen)</option>
+                  <option value="1080">1080p Full HD</option>
+                </select>
+              </div>
+            </div>
+            <div class="setting-group">
+              <label for="set-screen-quality">Ekran Paylaşımı Kalitesi</label>
+              <select id="set-screen-quality">
+                <option value="720_30">720p 30 FPS — Hafif (Düşük RAM / İnternet)</option>
+                <option value="1080_60" selected>1080p 60 FPS — Akıcı (Oyun Yayını)</option>
+              </select>
+            </div>
+            <div class="video-preview-box">
+              <video id="settings-video-preview" autoplay muted playsinline></video>
+              <div id="settings-video-placeholder" class="video-preview-placeholder">Kamera önizlemesi kapalı.</div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;"><button type="button" id="btn-video-preview" class="btn btn-secondary btn-sm">Kamerayı Test Et</button></div>
+          </div>
+
+          <div id="tab-profile" class="tab-panel">
+            <div class="profile-modal-row">
+              <label class="avatar-upload" for="modal-avatar-input">
+                <div id="modal-avatar-preview" class="avatar-circle avatar-lg"><span class="avatar-initials">?</span></div>
+                <span class="avatar-edit-badge"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg></span>
+                <input id="modal-avatar-input" type="file" accept="image/*" hidden />
+              </label>
+              <div style="flex:1;">
+                <label class="field-label" for="modal-nick-input">Takma Adın</label>
+                <input id="modal-nick-input" type="text" maxlength="24" placeholder="Nick..." autocomplete="off" />
+                <div class="avatar-actions-row" style="margin-top:8px;">
+                  <button type="button" id="modal-avatar-pick-btn" class="text-link">Fotoğraf Seç</button>
+                  <button type="button" id="modal-avatar-clear-btn" class="text-link danger hidden">Kaldır</button>
+                </div>
+              </div>
+            </div>
+
+            <div class="sub-card">
+              <div class="toggle-row">
+                <div>
+                  <strong>Sohbet Bildirim Sesi</strong>
+                  <p class="muted-small">Yeni mesaj geldiğinde kısa bildirim sesi çal.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-chat-sounds" checked /><span class="slider"></span></label>
+              </div>
+              <div class="toggle-row">
+                <div>
+                  <strong>Odaya Mikrofon Kapalı Gir</strong>
+                  <p class="muted-small">Her ses odasına girdiğinde mikrofonun kapalı başlasın.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-join-muted" /><span class="slider"></span></label>
+              </div>
+              <div id="row-close-to-tray" class="toggle-row hidden">
+                <div>
+                  <strong>X'e Basınca Tepsiye Küçült</strong>
+                  <p class="muted-small">Açıkken uygulama arka planda kalır; kapalıysa X'e basınca tamamen kapanır.</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-close-to-tray" checked /><span class="slider"></span></label>
+              </div>
+            </div>
+
+            <div class="sub-card" style="flex-direction:row;align-items:center;justify-content:space-between;">
+              <div>
+                <strong>Oturum Yönetimi</strong>
+                <p id="settings-userid-label" class="muted-small">Oturumun Windows DPAPI ile şifreli saklanır.</p>
+              </div>
+              <button type="button" id="btn-logout" class="btn btn-danger btn-sm">Çıkış Yap</button>
+            </div>
+          </div>
+
+          <div id="tab-resources" class="tab-panel">
+            <div class="res-summary-grid">
+              <div class="res-stat-card">
+                <span class="res-stat-label">Toplam RAM (PWS)</span>
+                <strong id="res-total-ram" class="res-stat-val">-- MB</strong>
+              </div>
+              <div class="res-stat-card">
+                <span class="res-stat-label">Toplam CPU</span>
+                <strong id="res-total-cpu" class="res-stat-val">-- %</strong>
+                <span id="res-cores-sub" class="res-stat-sub">Mantıksal çekirdek</span>
+              </div>
+              <div class="res-stat-card">
+                <span class="res-stat-label">Toplam Süreç</span>
+                <strong id="res-proc-count" class="res-stat-val">--</strong>
+                <span class="res-stat-sub">2 sn'de bir yenilenir</span>
+              </div>
+            </div>
+            <div class="sub-card" style="padding: 8px 10px;">
+              <div class="res-table-head">
+                <span>Süreç</span>
+                <span>PID</span>
+                <span>RAM</span>
+                <span>CPU</span>
+              </div>
+              <div id="res-proc-list" class="res-proc-list"></div>
+            </div>
+            <p class="helper-text">ÇakmaDC.exe ve tüm WebView2 alt süreçlerinin gerçek Private Working Set RAM ve mantıksal çekirdeğe bölünmüş CPU toplamıdır. Yalnızca bu sekme açıkken 2 saniyede bir ölçüm yapar.</p>
+          </div>
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="reset-settings-btn" class="btn btn-ghost btn-sm">Varsayılana Sıfırla</button>
+          <button type="button" id="done-settings-btn" class="btn btn-primary btn-sm">Tamam</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js?v=8"></script>
+</body>
+</html>

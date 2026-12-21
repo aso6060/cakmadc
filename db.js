@@ -1,0 +1,671 @@
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+const { DatabaseSync } = require('node:sqlite');
+
+const PERM_VIEW_HISTORY = 1 << 0;
+const PERM_SEND_MESSAGES = 1 << 1;
+const PERM_MANAGE_CHANNELS = 1 << 2;
+const PERM_MANAGE_SERVER = 1 << 3;
+const PERM_KICK_MEMBERS = 1 << 4;
+const PERM_MANAGE_INVITES = 1 << 5;
+const PERM_DELETE_SERVER = 1 << 6;
+const PERM_MEMBER_DEFAULT = PERM_VIEW_HISTORY | PERM_SEND_MESSAGES;
+const PERM_OWNER_ALL =
+  PERM_VIEW_HISTORY |
+  PERM_SEND_MESSAGES |
+  PERM_MANAGE_CHANNELS |
+  PERM_MANAGE_SERVER |
+  PERM_KICK_MEMBERS |
+  PERM_MANAGE_INVITES |
+  PERM_DELETE_SERVER;
+
+const DEFAULT_TEXT_CHANNEL = 'genel';
+const INVITE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+function resolveDataDir(customDir) {
+  const dir = customDir || process.env.DATA_DIR || path.join(os.homedir(), '.cakmadc-data');
+  return path.resolve(dir);
+}
+
+function hashToken(rawToken) {
+  return crypto.createHash('sha256').update(String(rawToken || '')).digest('hex');
+}
+
+function generateInviteCode(len = 10) {
+  const bytes = crypto.randomBytes(len);
+  let out = '';
+  for (let i = 0; i < len; i++) {
+    out += INVITE_ALPHABET[bytes[i] % INVITE_ALPHABET.length];
+  }
+  return out;
+}
+
+const MIGRATIONS = [
+  {
+    version: 1,
+    name: 'initial_schema',
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS users (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          avatar TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          last_seen_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS servers (
+          id TEXT PRIMARY KEY,
+          name TEXT NOT NULL,
+          icon TEXT NOT NULL DEFAULT '',
+          owner_id TEXT NOT NULL,
+          invite_code TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (owner_id) REFERENCES users(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS roles (
+          id TEXT PRIMARY KEY,
+          server_id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          permissions INTEGER NOT NULL,
+          position INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS memberships (
+          server_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          role_id TEXT NOT NULL,
+          joined_at INTEGER NOT NULL,
+          PRIMARY KEY (server_id, user_id),
+          FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE,
+          FOREIGN KEY (role_id) REFERENCES roles(id)
+        );
+
+        CREATE TABLE IF NOT EXISTS channels (
+          server_id TEXT NOT NULL,
+          id TEXT NOT NULL,
+          name TEXT NOT NULL,
+          type TEXT NOT NULL DEFAULT 'voice',
+          locked INTEGER NOT NULL DEFAULT 0,
+          min_perm INTEGER NOT NULL DEFAULT 1,
+          position INTEGER NOT NULL DEFAULT 0,
+          PRIMARY KEY (server_id, id),
+          FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE
+        );
+
+        CREATE TABLE IF NOT EXISTS messages (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          id TEXT NOT NULL UNIQUE,
+          server_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL DEFAULT 'genel',
+          user_id TEXT NOT NULL,
+          author_name TEXT NOT NULL,
+          author_avatar TEXT NOT NULL DEFAULT '',
+          text TEXT NOT NULL DEFAULT '',
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id)
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_messages_srv_ch_seq
+          ON messages(server_id, channel_id, seq DESC);
+
+        CREATE TABLE IF NOT EXISTS attachments (
+          id TEXT PRIMARY KEY,
+          message_id TEXT,
+          server_id TEXT NOT NULL DEFAULT 'ana-grup',
+          uploader_id TEXT,
+          name TEXT NOT NULL,
+          mime TEXT NOT NULL,
+          size INTEGER NOT NULL,
+          is_image INTEGER NOT NULL DEFAULT 0,
+          url TEXT NOT NULL,
+          disk_path TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE SET NULL
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_attachments_msg
+          ON attachments(message_id);
+      `);
+    },
+  },
+  {
+    version: 2,
+    name: 'auth_sessions_invites_and_owner_perms',
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS sessions (
+          token_hash TEXT PRIMARY KEY,
+          user_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          last_used_at INTEGER NOT NULL,
+          revoked INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
+
+        CREATE TABLE IF NOT EXISTS invites (
+          code TEXT PRIMARY KEY,
+          server_id TEXT NOT NULL,
+          created_by TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          expires_at INTEGER,
+          max_uses INTEGER,
+          uses INTEGER NOT NULL DEFAULT 0,
+          revoked INTEGER NOT NULL DEFAULT 0,
+          FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
+          FOREIGN KEY (created_by) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_invites_server ON invites(server_id);
+      `);
+
+      const cols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+      if (!cols.has('last_server_id')) db.exec('ALTER TABLE users ADD COLUMN last_server_id TEXT;');
+      if (!cols.has('last_channel_id')) db.exec('ALTER TABLE users ADD COLUMN last_channel_id TEXT;');
+
+      // Upgrade existing owner roles to full owner permission bitmask non-destructively
+      db.prepare("UPDATE roles SET permissions = ? WHERE id LIKE '%:owner'").run(PERM_OWNER_ALL);
+      db.prepare("UPDATE roles SET permissions = ? WHERE id LIKE '%:member'").run(PERM_MEMBER_DEFAULT);
+    },
+  },
+];
+
+function createDatabase(options = {}) {
+  const dataDir = resolveDataDir(options.dataDir);
+  const uploadsDir = path.join(dataDir, 'uploads');
+  const dbPath = path.join(dataDir, 'cakmadc.db');
+  fs.mkdirSync(uploadsDir, { recursive: true });
+
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA foreign_keys = ON;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS schema_migrations (
+      version INTEGER PRIMARY KEY,
+      name TEXT NOT NULL,
+      applied_at INTEGER NOT NULL
+    );
+  `);
+
+  const applied = new Set(db.prepare('SELECT version FROM schema_migrations').all().map((r) => r.version));
+  for (const mig of MIGRATIONS) {
+    if (applied.has(mig.version)) continue;
+    db.exec('BEGIN');
+    try {
+      mig.up(db);
+      db.prepare('INSERT INTO schema_migrations (version, name, applied_at) VALUES (?, ?, ?)').run(
+        mig.version,
+        mig.name,
+        Date.now()
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  const stmts = {
+    insertUser: db.prepare(`
+      INSERT INTO users (id, name, avatar, created_at, last_seen_at, last_server_id, last_channel_id)
+      VALUES (?, ?, ?, ?, ?, NULL, NULL)
+    `),
+    getUser: db.prepare('SELECT id, name, avatar, created_at, last_seen_at, last_server_id, last_channel_id FROM users WHERE id = ?'),
+    updateUserProfile: db.prepare('UPDATE users SET name = ?, avatar = ?, last_seen_at = ? WHERE id = ?'),
+    updateUserLastLoc: db.prepare('UPDATE users SET last_server_id = ?, last_channel_id = ?, last_seen_at = ? WHERE id = ?'),
+    clearUsersLastServer: db.prepare('UPDATE users SET last_server_id = NULL, last_channel_id = NULL WHERE last_server_id = ?'),
+
+    insertSession: db.prepare('INSERT INTO sessions (token_hash, user_id, created_at, last_used_at, revoked) VALUES (?, ?, ?, ?, 0)'),
+    getSessionByHash: db.prepare('SELECT token_hash, user_id, created_at, last_used_at, revoked FROM sessions WHERE token_hash = ?'),
+    touchSession: db.prepare('UPDATE sessions SET last_used_at = ? WHERE token_hash = ?'),
+    revokeSession: db.prepare('UPDATE sessions SET revoked = 1 WHERE token_hash = ?'),
+
+    getServer: db.prepare('SELECT id, name, icon, owner_id, invite_code, created_at FROM servers WHERE id = ?'),
+    insertServer: db.prepare('INSERT INTO servers (id, name, icon, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+    updateServerMeta: db.prepare('UPDATE servers SET name = ?, icon = ? WHERE id = ?'),
+    deleteServer: db.prepare('DELETE FROM servers WHERE id = ?'),
+
+    insertRole: db.prepare('INSERT OR IGNORE INTO roles (id, server_id, name, permissions, position) VALUES (?, ?, ?, ?, ?)'),
+    getMembership: db.prepare(`
+      SELECT m.server_id, m.user_id, m.role_id, m.joined_at, r.name AS role_name, r.permissions
+      FROM memberships m
+      JOIN roles r ON r.id = m.role_id
+      WHERE m.server_id = ? AND m.user_id = ?
+    `),
+    insertMembership: db.prepare('INSERT OR IGNORE INTO memberships (server_id, user_id, role_id, joined_at) VALUES (?, ?, ?, ?)'),
+    deleteMembership: db.prepare('DELETE FROM memberships WHERE server_id = ? AND user_id = ?'),
+    getUserServers: db.prepare(`
+      SELECT s.id, s.name, s.icon, s.owner_id, s.created_at,
+             m.role_id, m.joined_at, r.name AS role_name, r.permissions
+      FROM memberships m
+      JOIN servers s ON s.id = m.server_id
+      JOIN roles r ON r.id = m.role_id
+      WHERE m.user_id = ?
+      ORDER BY m.joined_at ASC
+    `),
+    getServerMembers: db.prepare(`
+      SELECT u.id, u.name, u.avatar, m.role_id, r.name AS role_name, r.permissions, m.joined_at
+      FROM memberships m
+      JOIN users u ON u.id = m.user_id
+      JOIN roles r ON r.id = m.role_id
+      WHERE m.server_id = ?
+      ORDER BY r.position DESC, m.joined_at ASC
+    `),
+
+    getChannelsByType: db.prepare(`
+      SELECT id, name, type, locked, min_perm, position
+      FROM channels WHERE server_id = ? AND type = ?
+      ORDER BY position ASC, id ASC
+    `),
+    getAllChannels: db.prepare(`
+      SELECT id, name, type, locked, min_perm, position
+      FROM channels WHERE server_id = ?
+      ORDER BY position ASC, id ASC
+    `),
+    getChannel: db.prepare('SELECT id, name, type, locked, min_perm, position FROM channels WHERE server_id = ? AND id = ?'),
+    insertChannel: db.prepare(`
+      INSERT OR IGNORE INTO channels (server_id, id, name, type, locked, min_perm, position)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `),
+    deleteChannel: db.prepare('DELETE FROM channels WHERE server_id = ? AND id = ? AND locked = 0'),
+
+    insertInvite: db.prepare(`
+      INSERT INTO invites (code, server_id, created_by, created_at, expires_at, max_uses, uses, revoked)
+      VALUES (?, ?, ?, ?, ?, ?, 0, 0)
+    `),
+    getInvite: db.prepare(`
+      SELECT code, server_id, created_by, created_at, expires_at, max_uses, uses, revoked
+      FROM invites WHERE code = ?
+    `),
+    listServerInvites: db.prepare(`
+      SELECT code, server_id, created_by, created_at, expires_at, max_uses, uses, revoked
+      FROM invites WHERE server_id = ? AND revoked = 0
+      ORDER BY created_at DESC LIMIT 20
+    `),
+    incInviteUses: db.prepare('UPDATE invites SET uses = uses + 1 WHERE code = ?'),
+    revokeInvite: db.prepare('UPDATE invites SET revoked = 1 WHERE server_id = ? AND code = ?'),
+
+    insertMessage: db.prepare(`
+      INSERT INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    getMessageById: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
+      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id WHERE m.id = ?
+    `),
+    getRecentMessages: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
+      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+      WHERE m.server_id = ? AND m.channel_id = ?
+      ORDER BY m.seq DESC LIMIT ?
+    `),
+    getOlderMessages: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
+      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+      WHERE m.server_id = ? AND m.channel_id = ? AND m.seq < ?
+      ORDER BY m.seq DESC LIMIT ?
+    `),
+    getMissedMessages: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
+      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+      WHERE m.server_id = ? AND m.channel_id = ? AND m.seq > ?
+      ORDER BY m.seq ASC LIMIT ?
+    `),
+    hasOlderThan: db.prepare('SELECT 1 AS yes FROM messages WHERE server_id = ? AND channel_id = ? AND seq < ? LIMIT 1'),
+
+    insertAttachment: db.prepare(`
+      INSERT INTO attachments (id, message_id, server_id, uploader_id, name, mime, size, is_image, url, disk_path, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `),
+    linkAttachmentToMessage: db.prepare('UPDATE attachments SET message_id = ?, server_id = ? WHERE id = ? AND message_id IS NULL'),
+    getAttachment: db.prepare('SELECT id, message_id, server_id, uploader_id, name, mime, size, is_image, url, disk_path, created_at FROM attachments WHERE id = ?'),
+    countStats: db.prepare(`
+      SELECT
+        (SELECT COUNT(*) FROM servers) AS servers,
+        (SELECT COUNT(*) FROM users) AS users,
+        (SELECT COUNT(*) FROM messages) AS messages,
+        (SELECT COUNT(*) FROM attachments) AS attachments
+    `),
+  };
+
+  function rowToMessage(r) {
+    const out = {
+      seq: r.seq,
+      id: r.id,
+      channelId: r.channel_id,
+      from: r.user_id,
+      name: r.author_name,
+      avatar: r.author_avatar || '',
+      text: r.text || '',
+      ts: r.created_at,
+    };
+    if (r.att_id) {
+      out.attachment = {
+        id: r.att_id,
+        name: r.att_name,
+        mime: r.att_mime,
+        size: r.att_size,
+        isImage: Boolean(r.att_is_image),
+        url: r.att_url,
+      };
+    }
+    return out;
+  }
+
+  function registerUser(name, avatar = '') {
+    const now = Date.now();
+    const userId = 'u_' + crypto.randomBytes(8).toString('hex');
+    const sessionToken = crypto.randomBytes(32).toString('hex');
+    const tokenHash = hashToken(sessionToken);
+    db.exec('BEGIN');
+    try {
+      stmts.insertUser.run(userId, name, avatar || '', now, now);
+      stmts.insertSession.run(tokenHash, userId, now, now);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return { user: stmts.getUser.get(userId), sessionToken };
+  }
+
+  function verifySession(rawToken) {
+    if (!rawToken || typeof rawToken !== 'string' || rawToken.length < 16) return null;
+    const h = hashToken(rawToken);
+    const s = stmts.getSessionByHash.get(h);
+    if (!s || s.revoked) return null;
+    const user = stmts.getUser.get(s.user_id);
+    if (!user) return null;
+    stmts.touchSession.run(Date.now(), h);
+    return user;
+  }
+
+  function revokeSession(rawToken) {
+    if (!rawToken || typeof rawToken !== 'string') return;
+    stmts.revokeSession.run(hashToken(rawToken));
+  }
+
+  function updateUserProfile(userId, name, avatar) {
+    stmts.updateUserProfile.run(name, avatar || '', Date.now(), userId);
+    return stmts.getUser.get(userId);
+  }
+
+  function setUserLastLocation(userId, serverId, channelId) {
+    stmts.updateUserLastLoc.run(serverId || null, channelId || null, Date.now(), userId);
+  }
+
+  function createNewServer({ ownerId, name, icon = '' }) {
+    const now = Date.now();
+    const serverId = 's_' + crypto.randomBytes(6).toString('hex');
+    const initInvite = generateInviteCode(10);
+    db.exec('BEGIN');
+    try {
+      stmts.insertServer.run(serverId, name, icon || '', ownerId, initInvite, now);
+      stmts.insertRole.run(`${serverId}:owner`, serverId, 'Kurucu', PERM_OWNER_ALL, 100);
+      stmts.insertRole.run(`${serverId}:member`, serverId, 'Üye', PERM_MEMBER_DEFAULT, 50);
+      // Ready-to-use default text channel "genel" and voice channel "Sesli Sohbet"
+      stmts.insertChannel.run(serverId, DEFAULT_TEXT_CHANNEL, 'genel', 'text', 1, PERM_VIEW_HISTORY, 0);
+      stmts.insertChannel.run(serverId, 'sesli-sohbet', 'Sesli Sohbet', 'voice', 1, PERM_VIEW_HISTORY, 1);
+      stmts.insertMembership.run(serverId, ownerId, `${serverId}:owner`, now);
+      stmts.insertInvite.run(initInvite, serverId, ownerId, now, now + 7 * 24 * 3600 * 1000, null);
+      stmts.updateUserLastLoc.run(serverId, DEFAULT_TEXT_CHANNEL, now, ownerId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return stmts.getServer.get(serverId);
+  }
+
+  function getUserServers(userId) {
+    return stmts.getUserServers.all(userId).map((r) => ({
+      id: r.id,
+      name: r.name,
+      icon: r.icon || '',
+      ownerId: r.owner_id,
+      isOwner: r.owner_id === userId,
+      roleName: r.role_name,
+      permissions: r.permissions,
+      joinedAt: r.joined_at,
+    }));
+  }
+
+  function getServerChannels(serverId) {
+    const all = stmts.getAllChannels.all(serverId);
+    const textChannels = all.filter((c) => c.type === 'text').map((c) => ({ id: c.id, name: c.name, type: 'text', locked: Boolean(c.locked) }));
+    const voiceChannels = all.filter((c) => c.type !== 'text').map((c) => ({ id: c.id, name: c.name, type: 'voice', locked: Boolean(c.locked) }));
+    return { textChannels, voiceChannels };
+  }
+
+  function canAccessChannel(serverId, userId, channelId, requiredPerm = PERM_VIEW_HISTORY) {
+    if (!serverId || !userId) return { ok: false, reason: 'Oturum gerekli.' };
+    const mem = stmts.getMembership.get(serverId, userId);
+    if (!mem) return { ok: false, reason: 'Bu sunucunun üyesi değilsin.' };
+    const ch = stmts.getChannel.get(serverId, channelId);
+    if (!ch) return { ok: false, reason: 'Kanal bulunamadı.' };
+    const need = ch.min_perm | requiredPerm;
+    if ((mem.permissions & need) !== need) return { ok: false, reason: 'Bu işlem için yetkin yok.' };
+    return { ok: true, membership: mem, channel: ch };
+  }
+
+  function hasServerPerm(serverId, userId, permBit) {
+    const srv = stmts.getServer.get(serverId);
+    if (!srv) return { ok: false, reason: 'Sunucu bulunamadı.' };
+    const mem = stmts.getMembership.get(serverId, userId);
+    if (!mem) return { ok: false, reason: 'Bu sunucunun üyesi değilsin.' };
+    if (srv.owner_id === userId || (mem.permissions & permBit) === permBit) {
+      return { ok: true, server: srv, membership: mem };
+    }
+    return { ok: false, reason: 'Bu işlem sadece sunucu sahibine açıktır.' };
+  }
+
+  function createChannel(serverId, id, name, type = 'voice') {
+    const existing = stmts.getAllChannels.all(serverId);
+    stmts.insertChannel.run(serverId, id, name, type === 'text' ? 'text' : 'voice', 0, PERM_VIEW_HISTORY, existing.length + 1);
+    return getServerChannels(serverId);
+  }
+
+  function deleteChannel(serverId, id) {
+    const res = stmts.deleteChannel.run(serverId, id);
+    return { deleted: res.changes > 0, ...getServerChannels(serverId) };
+  }
+
+  function updateServerMeta(serverId, name, icon) {
+    stmts.updateServerMeta.run(name, icon || '', serverId);
+    return stmts.getServer.get(serverId);
+  }
+
+  function kickMember(serverId, targetUserId) {
+    const srv = stmts.getServer.get(serverId);
+    if (!srv) return { ok: false, error: 'Sunucu bulunamadı.' };
+    if (srv.owner_id === targetUserId) return { ok: false, error: 'Sunucu sahibi atılamaz.' };
+    const res = stmts.deleteMembership.run(serverId, targetUserId);
+    const u = stmts.getUser.get(targetUserId);
+    if (u && u.last_server_id === serverId) {
+      stmts.updateUserLastLoc.run(null, null, Date.now(), targetUserId);
+    }
+    return { ok: res.changes > 0 };
+  }
+
+  function deleteServer(serverId) {
+    db.exec('BEGIN');
+    try {
+      stmts.clearUsersLastServer.run(serverId);
+      const res = stmts.deleteServer.run(serverId);
+      db.exec('COMMIT');
+      return res.changes > 0;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  function createInvite({ serverId, createdBy, expiresInHours = 168, maxUses = null }) {
+    const now = Date.now();
+    const expiresAt = expiresInHours && Number(expiresInHours) > 0 ? now + Number(expiresInHours) * 3600 * 1000 : null;
+    const maxU = maxUses && Number(maxUses) > 0 ? Math.floor(Number(maxUses)) : null;
+    let code = generateInviteCode(10);
+    while (stmts.getInvite.get(code)) code = generateInviteCode(10);
+    stmts.insertInvite.run(code, serverId, createdBy, now, expiresAt, maxU);
+    return stmts.getInvite.get(code);
+  }
+
+  function listServerInvites(serverId) {
+    const now = Date.now();
+    return stmts.listServerInvites.all(serverId).map((inv) => ({
+      code: inv.code,
+      serverId: inv.server_id,
+      createdAt: inv.created_at,
+      expiresAt: inv.expires_at,
+      expired: Boolean(inv.expires_at && inv.expires_at <= now),
+      maxUses: inv.max_uses,
+      uses: inv.uses,
+    }));
+  }
+
+  function revokeInvite(serverId, code) {
+    const res = stmts.revokeInvite.run(serverId, String(code || '').toUpperCase());
+    return res.changes > 0;
+  }
+
+  function redeemInvite(rawCode, userId) {
+    const code = String(rawCode || '').trim().toUpperCase().replace(/[^A-Z0-9]/g, '');
+    if (!code) return { ok: false, error: 'Geçersiz davet kodu.' };
+    const inv = stmts.getInvite.get(code);
+    if (!inv || inv.revoked) return { ok: false, error: 'Davet kodu geçersiz veya iptal edilmiş.' };
+    if (inv.expires_at && inv.expires_at <= Date.now()) return { ok: false, error: 'Davet kodunun süresi dolmuş.' };
+    if (inv.max_uses && inv.uses >= inv.max_uses) return { ok: false, error: 'Davet kodunun kullanım limiti dolmuş.' };
+    const srv = stmts.getServer.get(inv.server_id);
+    if (!srv) return { ok: false, error: 'Sunucu artık mevcut değil.' };
+
+    const already = stmts.getMembership.get(srv.id, userId);
+    if (!already) {
+      db.exec('BEGIN');
+      try {
+        stmts.insertMembership.run(srv.id, userId, `${srv.id}:member`, Date.now());
+        stmts.incInviteUses.run(code);
+        db.exec('COMMIT');
+      } catch (err) {
+        db.exec('ROLLBACK');
+        throw err;
+      }
+    }
+    return { ok: true, server: srv, alreadyMember: Boolean(already) };
+  }
+
+  function createMessage({ id, serverId, channelId = DEFAULT_TEXT_CHANNEL, userId, authorName, authorAvatar, text, attachmentId = null, ts = Date.now() }) {
+    const msgId = id || crypto.randomBytes(6).toString('hex');
+    db.exec('BEGIN');
+    try {
+      stmts.insertMessage.run(msgId, serverId, channelId, userId, authorName, authorAvatar || '', text || '', ts);
+      if (attachmentId) stmts.linkAttachmentToMessage.run(msgId, serverId, attachmentId);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    const row = stmts.getMessageById.get(msgId);
+    return row ? rowToMessage(row) : null;
+  }
+
+  function getRecentMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, limit = 50) {
+    const lim = Math.max(1, Math.min(100, Number(limit) || 50));
+    const rows = stmts.getRecentMessages.all(serverId, channelId, lim);
+    const messages = rows.reverse().map(rowToMessage);
+    const oldestSeq = messages.length > 0 ? messages[0].seq : null;
+    const latestSeq = messages.length > 0 ? messages[messages.length - 1].seq : null;
+    const hasMore = oldestSeq !== null ? Boolean(stmts.hasOlderThan.get(serverId, channelId, oldestSeq)) : false;
+    return { messages, hasMore, oldestSeq, latestSeq };
+  }
+
+  function getOlderMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, beforeSeq, limit = 50) {
+    const lim = Math.max(1, Math.min(100, Number(limit) || 50));
+    const rows = stmts.getOlderMessages.all(serverId, channelId, Number(beforeSeq) || 0, lim);
+    const messages = rows.reverse().map(rowToMessage);
+    const oldestSeq = messages.length > 0 ? messages[0].seq : null;
+    const hasMore = oldestSeq !== null ? Boolean(stmts.hasOlderThan.get(serverId, channelId, oldestSeq)) : false;
+    return { messages, hasMore, oldestSeq };
+  }
+
+  function getMissedMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, afterSeq, limit = 100) {
+    const lim = Math.max(1, Math.min(200, Number(limit) || 100));
+    return stmts.getMissedMessages.all(serverId, channelId, Number(afterSeq) || 0, lim).map(rowToMessage);
+  }
+
+  function saveAttachmentRecord({ id, serverId, uploaderId, name, mime, size, isImage, url, diskPath }) {
+    stmts.insertAttachment.run(id, null, serverId, uploaderId || null, name, mime, size, isImage ? 1 : 0, url, diskPath, Date.now());
+    return stmts.getAttachment.get(id);
+  }
+
+  return {
+    db,
+    dataDir,
+    dbPath,
+    uploadsDir,
+    PERM_VIEW_HISTORY,
+    PERM_SEND_MESSAGES,
+    PERM_MANAGE_CHANNELS,
+    PERM_MANAGE_SERVER,
+    PERM_KICK_MEMBERS,
+    PERM_MANAGE_INVITES,
+    PERM_DELETE_SERVER,
+    PERM_OWNER_ALL,
+    registerUser,
+    verifySession,
+    revokeSession,
+    getUser: (id) => stmts.getUser.get(id) || null,
+    updateUserProfile,
+    setUserLastLocation,
+    createNewServer,
+    getServer: (id) => stmts.getServer.get(id) || null,
+    getUserServers,
+    getServerMembers: (id) => stmts.getServerMembers.all(id),
+    getServerChannels,
+    canAccessChannel,
+    hasServerPerm,
+    createChannel,
+    deleteChannel,
+    updateServerMeta,
+    kickMember,
+    deleteServer,
+    createInvite,
+    listServerInvites,
+    revokeInvite,
+    redeemInvite,
+    createMessage,
+    getRecentMessages,
+    getOlderMessages,
+    getMissedMessages,
+    saveAttachmentRecord,
+    getAttachment: (id) => stmts.getAttachment.get(id) || null,
+    getStats: () => stmts.countStats.get(),
+    close() { try { db.close(); } catch {} },
+  };
+}
+
+module.exports = {
+  createDatabase,
+  PERM_VIEW_HISTORY,
+  PERM_SEND_MESSAGES,
+  PERM_MANAGE_CHANNELS,
+  PERM_MANAGE_SERVER,
+  PERM_KICK_MEMBERS,
+  PERM_MANAGE_INVITES,
+  PERM_DELETE_SERVER,
+  PERM_OWNER_ALL,
+};
