@@ -159,6 +159,22 @@ function parseIsoDurationSec(iso) {
   return (Number(m[1] || 0) * 3600) + (Number(m[2] || 0) * 60) + Number(m[3] || 0);
 }
 
+function parseColonDurationSec(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const parts = text.trim().split(':').map((n) => Number(n));
+  if (parts.some((n) => !Number.isFinite(n) || n < 0)) return 0;
+  if (parts.length === 2) return parts[0] * 60 + parts[1];
+  if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+  return 0;
+}
+
+function parseViewCountText(text) {
+  if (!text || typeof text !== 'string') return 0;
+  const digits = text.replace(/[^0-9]/g, '');
+  const n = Number(digits);
+  return Number.isFinite(n) ? n : 0;
+}
+
 function containsTerm(normText, term) {
   const normTerm = normalizeTr(term);
   if (!normTerm) return false;
@@ -166,31 +182,38 @@ function containsTerm(normText, term) {
   return padded.includes(` ${normTerm} `);
 }
 
-function matchesQuery(normQuery, normTitle, normChannel) {
+function getQueryTokens(normQuery) {
   const tokens = normQuery.split(' ').filter((t) => t.length >= 2);
-  const effective = tokens.length > 0 ? tokens : normQuery.split(' ').filter(Boolean);
-  if (effective.length === 0) return true;
+  return tokens.length > 0 ? tokens : normQuery.split(' ').filter(Boolean);
+}
+
+function matchScore(tokens, normQuery, normTitle, normChannel) {
+  if (tokens.length === 0) return 2;
   const haystack = `${normTitle} ${normChannel}`;
-  if (haystack.includes(normQuery)) return true;
+  if (haystack.includes(normQuery)) return 2;
   let matched = 0;
-  for (const tok of effective) {
+  for (const tok of tokens) {
     if (haystack.includes(tok)) matched++;
   }
-  if (effective.length === 1) return matched === 1;
-  if (effective.length === 2) return matched >= 2 || (matched >= 1 && normTitle.includes(effective[0]));
-  return matched >= Math.ceil(effective.length * 0.6);
+  if (matched === tokens.length) return 2; // Tüm kelimeler eşleşti (sanatçı + şarkı adı)
+  if (tokens.length >= 3 && matched >= Math.ceil(tokens.length * 0.75)) return 1;
+  return 0;
 }
 
 function rankAndFilterVideos(query, videos) {
   const normQuery = normalizeTr(query);
+  const tokens = getQueryTokens(normQuery);
   const embeddable = (videos || []).filter(
     (v) => v && v.videoId && v.embeddable !== false && (!v.privacyStatus || v.privacyStatus === 'public')
   );
   if (embeddable.length === 0) return [];
 
-  // 1) Başlık veya kanalı aramayla eşleşmeyenleri ele
-  const relevant = embeddable.filter((v) => matchesQuery(normQuery, normalizeTr(v.title), normalizeTr(v.channel)));
-  const relevantPool = relevant.length > 0 ? relevant : embeddable;
+  // 1) Önce tüm kelimeleri eşleşen videoları ayır (ör. "Tarkan Şımarık" aramasında "Tarkan Dudu" elenir)
+  const fullMatches = embeddable.filter((v) => matchScore(tokens, normQuery, normalizeTr(v.title), normalizeTr(v.channel)) === 2);
+  const partialMatches = fullMatches.length > 0
+    ? fullMatches
+    : embeddable.filter((v) => matchScore(tokens, normQuery, normalizeTr(v.title), normalizeTr(v.channel)) >= 1);
+  const relevantPool = partialMatches.length > 0 ? partialMatches : embeddable;
 
   // 2) < 1 dk, > 10 dk ve canlı yayınları ele
   const durationOk = relevantPool.filter(
@@ -207,7 +230,6 @@ function rankAndFilterVideos(query, videos) {
   // 4) Kalanlardan en çok izleneni başa al; hiçbiri kalmazsa ilk alakalı sonucu döndür
   if (clean.length > 0) {
     const sortedClean = clean.slice().sort((a, b) => (b.viewCount || 0) - (a.viewCount || 0));
-    // Fallback list for "Yanlış şarkı": clean sorted + remaining relevant items deduplicated
     const seen = new Set(sortedClean.map((v) => v.videoId));
     for (const v of relevantPool) {
       if (!seen.has(v.videoId)) {
@@ -330,6 +352,56 @@ function createMusicService(options = {}) {
     return (data?.items || []).map(mapVideoItem);
   }
 
+  async function searchYouTubeWeb(query) {
+    const url = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&hl=en&gl=TR`;
+    const res = await fetchImpl(url, {
+      headers: {
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+        'Accept-Language': 'en-US,en;q=0.9',
+      },
+    });
+    if (!res.ok) return [];
+    const html = await res.text();
+    const m = html.match(/var ytInitialData = (\{.*?\});<\/script>/s);
+    if (!m) return [];
+    let data;
+    try { data = JSON.parse(m[1]); } catch { return []; }
+    const sections = data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents || [];
+    const items = [];
+    for (const sec of sections) {
+      const arr = sec?.itemSectionRenderer?.contents || [];
+      for (const c of arr) {
+        const v = c?.videoRenderer;
+        if (!v || !v.videoId || !/^[a-zA-Z0-9_-]{11}$/.test(v.videoId)) continue;
+        const title = (v.title?.runs || []).map((x) => x.text).join('').trim();
+        const channel = v.ownerText?.runs?.[0]?.text || v.longBylineText?.runs?.[0]?.text || 'YouTube';
+        const lenTxt = v.lengthText?.simpleText || '';
+        const durationSec = parseColonDurationSec(lenTxt);
+        const badges = v.badges || [];
+        const hasLiveBadge = badges.some((b) => /LIVE/i.test(b?.metadataBadgeRenderer?.label || ''));
+        const isLive = hasLiveBadge || durationSec === 0;
+        const viewCount = parseViewCountText(v.viewCountText?.simpleText || '');
+        const thumb = v.thumbnail?.thumbnails?.slice(-1)?.[0]?.url || `https://i.ytimg.com/vi/${v.videoId}/mqdefault.jpg`;
+        items.push({
+          source: 'youtube',
+          videoId: v.videoId,
+          url: `https://www.youtube.com/watch?v=${v.videoId}`,
+          title: title || 'YouTube Videosu',
+          channel,
+          thumbnail: thumb,
+          durationSec,
+          viewCount,
+          isLive,
+          embeddable: true,
+          privacyStatus: 'public',
+        });
+        if (items.length >= 18) break;
+      }
+      if (items.length >= 18) break;
+    }
+    return items;
+  }
+
   async function searchYouTube(rawQuery, userId) {
     const query = String(rawQuery || '').trim().slice(0, 120);
     if (!query) return { ok: false, error: 'Arama metni yazmalısın.' };
@@ -342,13 +414,56 @@ function createMusicService(options = {}) {
       return { ok: true, fromCache: true, items: cached };
     }
 
-    ensureQuotaDay();
-    if (dailySearchCount >= DAILY_SEARCH_LIMIT) {
-      return { ok: false, code: 'QUOTA_EXCEEDED', error: 'Günlük arama hakkı bitti, link yapıştırabilirsin.' };
+    if (!checkUserSearchRate(userId)) {
+      return { ok: false, code: 'RATE_LIMITED', error: 'Dakikada en fazla 5 arama yapabilirsin, biraz bekle.' };
     }
 
     const apiKey = getApiKey();
-    if (!apiKey) {
+    ensureQuotaDay();
+
+    // 1) YOUTUBE_API_KEY tanımlıysa ve günlük 100 kota dolmadıysa resmi YouTube Data API v3 kullan
+    if (apiKey && dailySearchCount < DAILY_SEARCH_LIMIT) {
+      async function runSearchList(withMusicCategory) {
+        dailySearchCount++;
+        const params = new URLSearchParams({
+          part: 'snippet',
+          q: query,
+          order: 'relevance',
+          maxResults: '15',
+          type: 'video',
+          videoEmbeddable: 'true',
+          key: apiKey,
+        });
+        if (withMusicCategory) params.set('videoCategoryId', '10');
+        const data = await ytFetchJson(`https://www.googleapis.com/youtube/v3/search?${params.toString()}`);
+        return (data?.items || []).map((i) => i?.id?.videoId).filter(Boolean);
+      }
+
+      try {
+        let ids = await runSearchList(true);
+        if (ids.length === 0 && dailySearchCount < DAILY_SEARCH_LIMIT) {
+          ids = await runSearchList(false);
+        }
+        if (ids.length > 0) {
+          const detailed = await fetchVideosDetails(ids);
+          const ranked = rankAndFilterVideos(query, detailed);
+          if (ranked.length > 0) {
+            setCachedSearch(normQuery, ranked);
+            return { ok: true, fromCache: false, engine: 'api-v3', items: ranked };
+          }
+        }
+      } catch (err) {
+        if (err.code === 'QUOTA_EXCEEDED' && options.disableWebFallback) {
+          return { ok: false, code: 'QUOTA_EXCEEDED', error: 'Günlük arama hakkı bitti, link yapıştırabilirsin.' };
+        }
+      }
+    }
+
+    // 2) API anahtarı yokken veya kota dolunca kullanıcıyı uğraştırmadan yerleşik YouTube aramasıyla devam et
+    if (options.disableWebFallback) {
+      if (apiKey && dailySearchCount >= DAILY_SEARCH_LIMIT) {
+        return { ok: false, code: 'QUOTA_EXCEEDED', error: 'Günlük arama hakkı bitti, link yapıştırabilirsin.' };
+      }
       return {
         ok: false,
         code: 'NO_API_KEY',
@@ -356,48 +471,16 @@ function createMusicService(options = {}) {
       };
     }
 
-    if (!checkUserSearchRate(userId)) {
-      return { ok: false, code: 'RATE_LIMITED', error: 'Dakikada en fazla 5 arama yapabilirsin, biraz bekle.' };
-    }
-
-    async function runSearchList(withMusicCategory) {
-      dailySearchCount++;
-      const params = new URLSearchParams({
-        part: 'snippet',
-        q: query,
-        order: 'relevance',
-        maxResults: '15',
-        type: 'video',
-        videoEmbeddable: 'true',
-        key: apiKey,
-      });
-      if (withMusicCategory) params.set('videoCategoryId', '10');
-      const data = await ytFetchJson(`https://www.googleapis.com/youtube/v3/search?${params.toString()}`);
-      return (data?.items || []).map((i) => i?.id?.videoId).filter(Boolean);
-    }
-
     try {
-      let ids = await runSearchList(true);
-      // Sonuç yoksa bir kez kategorisiz ara
-      if (ids.length === 0 && dailySearchCount < DAILY_SEARCH_LIMIT) {
-        ids = await runSearchList(false);
-      }
-      if (ids.length === 0) {
-        return { ok: false, error: 'Bu aramayla eşleşen gömülebilir video bulunamadı.' };
-      }
-      // İzlenme, süre ve durum TEK videos.list çağrısıyla alınır
-      const detailed = await fetchVideosDetails(ids);
-      const ranked = rankAndFilterVideos(query, detailed);
+      const webItems = await searchYouTubeWeb(query);
+      const ranked = rankAndFilterVideos(query, webItems);
       if (ranked.length === 0) {
-        return { ok: false, error: 'Bu aramayla gömülebilir video bulunamadı.' };
+        return { ok: false, error: 'Bu aramayla eşleşen şarkı bulunamadı, doğrudan YouTube linki yapıştırabilirsin.' };
       }
       setCachedSearch(normQuery, ranked);
-      return { ok: true, fromCache: false, items: ranked };
-    } catch (err) {
-      if (err.code === 'QUOTA_EXCEEDED') {
-        return { ok: false, code: 'QUOTA_EXCEEDED', error: 'Günlük arama hakkı bitti, link yapıştırabilirsin.' };
-      }
-      return { ok: false, error: 'YouTube araması şu an yapılamadı, doğrudan link yapıştırabilirsin.' };
+      return { ok: true, fromCache: false, engine: 'web', items: ranked };
+    } catch {
+      return { ok: false, error: 'Şarkı araması şu an yapılamadı, doğrudan YouTube linki veya /radyo kullanabilirsin.' };
     }
   }
 

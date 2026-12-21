@@ -1023,7 +1023,7 @@ function renderTextChannels() {
   const activeCh = state.textChannels.find((c) => c.id === state.activeTextChannelId) || state.textChannels[0];
   if (activeCh) {
     els.headerChannelName.textContent = activeCh.name;
-    els.chatIn.placeholder = `#${activeCh.name} kanalına mesaj yaz veya resim yapıştır (Ctrl+V)...`;
+    els.chatIn.placeholder = `#${activeCh.name} kanalına mesaj yaz veya /çal <şarkı>, /ara, /radyo...`;
   }
 
   for (const ch of state.textChannels) {
