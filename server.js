@@ -24,6 +24,11 @@ const MAX_AVATAR_BYTES = 140 * 1024;
 const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
 
 const SAFE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
+const BLOCKED_UPLOAD_EXTS = new Set([
+  '.exe', '.bat', '.cmd', '.com', '.msi', '.scr', '.ps1', '.vbs', '.vbe',
+  '.js', '.jse', '.wsf', '.wsh', '.hta', '.pif', '.cpl', '.jar', '.dll',
+  '.reg', '.html', '.htm', '.svg',
+]);
 const sanitizeName = (r) => (typeof r === 'string' ? r.trim().replace(/\s+/g, ' ').slice(0, 24) : '') || 'Misafir';
 const sanitizeTitle = (r) => (typeof r === 'string' ? r.trim().replace(/\s+/g, ' ').slice(0, 28) : '');
 const sanitizeAvatar = (r) => (typeof r === 'string' && r.startsWith('data:image/') && r.length <= MAX_AVATAR_BYTES ? r : '');
@@ -83,6 +88,8 @@ function createSeseGelServer(options = {}) {
     res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Session-Token, X-Server-Id, X-File-Name, X-File-Type');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
     if (req.method === 'OPTIONS') return res.sendStatus(204);
     next();
   });
@@ -102,6 +109,31 @@ function createSeseGelServer(options = {}) {
   const liveUsers = new Map(); // userId -> { ws, user, serverId, textChannelId }
   const liveRooms = new Map(); // serverId -> Map(userId -> memberObj)
 
+  // In-memory sliding-window rate limiter (spam & brute-force protection)
+  const rateBuckets = new Map(); // key -> number[]
+  function checkRateLimit(key, maxCount, windowMs) {
+    const now = Date.now();
+    let arr = rateBuckets.get(key);
+    if (!arr) { arr = []; rateBuckets.set(key, arr); }
+    const cutoff = now - windowMs;
+    while (arr.length > 0 && arr[0] <= cutoff) arr.shift();
+    if (arr.length >= maxCount) return false;
+    arr.push(now);
+    return true;
+  }
+  const rlPruneTimer = setInterval(() => {
+    const cutoff = Date.now() - 120_000;
+    for (const [k, arr] of rateBuckets.entries()) {
+      if (arr.length === 0 || arr[arr.length - 1] < cutoff) rateBuckets.delete(k);
+    }
+  }, 60_000);
+  if (typeof rlPruneTimer.unref === 'function') rlPruneTimer.unref();
+
+  function getClientIp(req) {
+    const xf = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    return xf || req.socket?.remoteAddress || 'unknown';
+  }
+
   function getLiveRoom(serverId) {
     if (!liveRooms.has(serverId)) liveRooms.set(serverId, new Map());
     return liveRooms.get(serverId);
@@ -118,6 +150,9 @@ function createSeseGelServer(options = {}) {
 
   // ---- AUTH ENDPOINTS ----
   app.post('/api/auth/register', express.json({ limit: '256kb' }), (req, res) => {
+    if (!checkRateLimit(`reg:${getClientIp(req)}`, 15, 60_000)) {
+      return res.status(429).json({ ok: false, code: 'RATE_LIMITED', error: 'Çok fazla deneme. Lütfen biraz bekle.' });
+    }
     const name = sanitizeName(req.body?.name);
     const avatar = sanitizeAvatar(req.body?.avatar);
     try {
@@ -152,9 +187,18 @@ function createSeseGelServer(options = {}) {
   });
 
   // ---- FILE UPLOAD & DOWNLOAD ----
-  app.post('/api/upload', express.raw({ type: '*/*', limit: '10mb' }), (req, res) => {
+  app.post('/api/upload', (req, res, next) => {
+    const cl = Number(req.headers['content-length'] || 0);
+    if (cl > MAX_UPLOAD_BYTES) {
+      return res.status(413).json({ ok: false, error: 'Dosya en fazla 10 MB olabilir.' });
+    }
+    next();
+  }, express.raw({ type: '*/*', limit: '10mb' }), (req, res) => {
     const user = store.verifySession(extractBearerToken(req));
     if (!user) return res.status(401).json({ ok: false, error: 'Oturum gerekli.' });
+    if (!checkRateLimit(`up:${user.id}`, 10, 60_000)) {
+      return res.status(429).json({ ok: false, code: 'RATE_LIMITED', error: 'Çok hızlı dosya yüklüyorsun. Lütfen bekle.' });
+    }
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ ok: false, error: 'Dosya boş.' });
     if (req.body.length > MAX_UPLOAD_BYTES) return res.status(413).json({ ok: false, error: 'Dosya en fazla 10 MB olabilir.' });
 
@@ -165,7 +209,14 @@ function createSeseGelServer(options = {}) {
     let rawName = 'dosya';
     try { rawName = decodeURIComponent(String(req.headers['x-file-name'] || 'dosya')); } catch {}
     const name = sanitizeFilename(rawName);
+    const ext = path.extname(name).toLowerCase();
+    if (BLOCKED_UPLOAD_EXTS.has(ext)) {
+      return res.status(415).json({ ok: false, code: 'UNSAFE_FILE_TYPE', error: `Güvenlik nedeniyle ${ext} türünde dosya yüklenemez.` });
+    }
     const mime = String(req.headers['x-file-type'] || 'application/octet-stream').split(';')[0].trim().slice(0, 80) || 'application/octet-stream';
+    if (mime.toLowerCase().includes('svg') || mime.toLowerCase().includes('html') || mime.toLowerCase().includes('javascript')) {
+      return res.status(415).json({ ok: false, code: 'UNSAFE_FILE_TYPE', error: 'Güvenlik nedeniyle bu dosya türü yüklenemez.' });
+    }
     const isImage = SAFE_IMAGE_MIMES.has(mime.toLowerCase());
     const id = crypto.randomBytes(8).toString('hex');
     const diskPath = path.join(store.uploadsDir, `${id}.bin`);
@@ -498,6 +549,10 @@ function createSeseGelServer(options = {}) {
 
       // ---- SERVER MANAGEMENT (AVAILABLE EVEN WITH 0 SERVERS) ----
       if (data.type === 'create-server') {
+        if (!checkRateLimit(`csrv:${selfUser.id}`, 5, 60_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı sunucu oluşturuyorsun, biraz bekle.' });
+          return;
+        }
         const name = sanitizeTitle(data.name);
         if (!name) { sendJson(ws, { type: 'error', message: 'Sunucu adı yazmalısın.' }); return; }
         const icon = sanitizeAvatar(data.icon);
@@ -507,6 +562,10 @@ function createSeseGelServer(options = {}) {
       }
 
       if (data.type === 'join-invite') {
+        if (!checkRateLimit(`jinv:${selfUser.id}`, 15, 60_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok fazla davet denemesi, biraz bekle.' });
+          return;
+        }
         const res = store.redeemInvite(data.code, selfUser.id);
         if (!res.ok) { sendJson(ws, { type: 'error', message: res.error }); return; }
         enterServerRoom(res.server.id, null, 0, false, false);
@@ -599,6 +658,10 @@ function createSeseGelServer(options = {}) {
         const isOwner = perm.server.owner_id === selfUser.id;
         sendJson(ws, { type: 'invites-list', serverId: targetSid, isOwner, invites: store.listServerInvites(targetSid) });
       } else if (data.type === 'create-invite') {
+        if (!checkRateLimit(`cinv:${selfUser.id}`, 15, 60_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı davet kodu üretiyorsun, biraz bekle.' });
+          return;
+        }
         const targetSid = sanitizeId(data.serverId) || currentServerId;
         const perm = store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY);
         if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
@@ -751,6 +814,10 @@ function createSeseGelServer(options = {}) {
         if ('screenStreamId' in data) selfMember.screenStreamId = data.screenStreamId || null;
         broadcastRoom(currentServerId, { type: 'member-state', member: serializeMember(selfMember) }, selfUser.id);
       } else if (data.type === 'chat') {
+        if (!checkRateLimit(`chat:${selfUser.id}`, 8, 5_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı mesaj gönderiyorsun, biraz yavaşla.' });
+          return;
+        }
         const chId = sanitizeId(data.channelId) || currentTextChannelId || 'genel';
         const auth = store.canAccessChannel(currentServerId, selfUser.id, chId, PERM_SEND_MESSAGES);
         if (!auth.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason }); return; }
@@ -803,6 +870,7 @@ function createSeseGelServer(options = {}) {
     },
     stop() {
       clearInterval(hb);
+      clearInterval(rlPruneTimer);
       return new Promise((resolve) => {
         wss.close(() => {
           server.close(() => {

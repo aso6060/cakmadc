@@ -224,8 +224,19 @@ function openImageCropper(file) {
   });
 }
 
-const escapeHtml = (s) => String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
-const linkify = (s) => escapeHtml(s).replace(/(https?:\/\/[^\s<]+)/g, '<a href="$1" target="_blank" rel="noopener noreferrer">$1</a>');
+const escapeHtml = (s) =>
+  String(s)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+const linkify = (s) =>
+  escapeHtml(s).replace(/(https?:\/\/[^\s<"'`]+)/g, (url) => {
+    const clean = url.replace(/(&quot;|&#39;)+$/g, '');
+    const suffix = url.slice(clean.length);
+    return `<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${suffix}`;
+  });
 
 const profile = loadJson(STORAGE_PROFILE, { name: '', avatar: '' });
 const rawSettings = loadJson(STORAGE_SETTINGS, DEFAULT_AUDIO_SETTINGS);
@@ -2169,9 +2180,11 @@ function closeLightbox() {
 }
 
 function resolveAttachmentUrl(url) {
-  if (!url) return '';
-  if (/^https?:\/\//i.test(url)) return url;
-  return `${getActiveBase()}${url.startsWith('/') ? '' : '/'}${url}`;
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (trimmed.startsWith('/api/files/')) return `${getActiveBase()}${trimmed}`;
+  return '';
 }
 
 async function uploadAndSendFile(file) {
@@ -2268,27 +2281,29 @@ function buildChatRow(msg, isLive = false) {
   if (msg.attachment && msg.attachment.url) {
     const att = msg.attachment;
     const fullUrl = resolveAttachmentUrl(att.url);
-    const dlUrl = `${fullUrl}${fullUrl.includes('?') ? '&' : '?'}dl=1`;
-    if (att.isImage) {
-      const img = document.createElement('img');
-      img.className = 'chat-attach-img';
-      img.src = fullUrl;
-      img.alt = att.name || 'Resim';
-      img.loading = 'lazy';
-      img.decoding = 'async';
-      img.addEventListener('click', () => openLightbox(fullUrl, att.name, dlUrl));
-      body.appendChild(img);
-    } else {
-      const card = document.createElement('div');
-      card.className = 'chat-file-card';
-      card.innerHTML = `
-        <span class="chat-file-ext">${escapeHtml(fileExtLabel(att.name))}</span>
-        <div class="chat-file-meta">
-          <span class="chat-file-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
-          <span class="chat-file-size">${formatFileSize(att.size)}</span>
-        </div>
-        <a class="chat-file-dl" href="${dlUrl}" download="${escapeHtml(att.name)}" target="_blank" rel="noopener noreferrer">İndir</a>`;
-      body.appendChild(card);
+    if (fullUrl) {
+      const dlUrl = `${fullUrl}${fullUrl.includes('?') ? '&' : '?'}dl=1`;
+      if (att.isImage) {
+        const img = document.createElement('img');
+        img.className = 'chat-attach-img';
+        img.src = fullUrl;
+        img.alt = att.name || 'Resim';
+        img.loading = 'lazy';
+        img.decoding = 'async';
+        img.addEventListener('click', () => openLightbox(fullUrl, att.name, dlUrl));
+        body.appendChild(img);
+      } else {
+        const card = document.createElement('div');
+        card.className = 'chat-file-card';
+        card.innerHTML = `
+          <span class="chat-file-ext">${escapeHtml(fileExtLabel(att.name))}</span>
+          <div class="chat-file-meta">
+            <span class="chat-file-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
+            <span class="chat-file-size">${formatFileSize(att.size)}</span>
+          </div>
+          <a class="chat-file-dl" href="${escapeHtml(dlUrl)}" download="${escapeHtml(att.name)}" target="_blank" rel="noopener noreferrer">İndir</a>`;
+        body.appendChild(card);
+      }
     }
   }
 
