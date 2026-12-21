@@ -107,6 +107,7 @@ export class WebRTCMesh {
       lastPacketsLost: 0,
       lastPacketsReceived: 0,
       lastAudioEnergy: 0,
+      muteTimers: new Set(),
     };
     this.peers.set(peerId, entry);
     this._syncStatsTimer();
@@ -169,7 +170,13 @@ export class WebRTCMesh {
         if (this.onRemoteVideo) this.onRemoteVideo(peerId, stream, track);
         const cleanup = () => { if (this.onRemoteVideoEnded) this.onRemoteVideoEnded(peerId, stream.id); };
         track.onended = cleanup;
-        track.onmute = () => setTimeout(() => { if (track.readyState === 'ended') cleanup(); }, 400);
+        track.onmute = () => {
+          const tid = setTimeout(() => {
+            entry.muteTimers.delete(tid);
+            if (track.readyState === 'ended') cleanup();
+          }, 400);
+          entry.muteTimers.add(tid);
+        };
       }
     };
 
@@ -277,7 +284,17 @@ export class WebRTCMesh {
   removePeer(peerId) {
     const entry = this.peers.get(peerId);
     if (!entry) return;
-    try { entry.pc.close(); } catch {}
+    for (const tid of entry.muteTimers) clearTimeout(tid);
+    entry.muteTimers.clear();
+    entry.pendingCandidates.length = 0;
+    try {
+      entry.pc.onnegotiationneeded = null;
+      entry.pc.onicecandidate = null;
+      entry.pc.oniceconnectionstatechange = null;
+      entry.pc.onconnectionstatechange = null;
+      entry.pc.ontrack = null;
+      entry.pc.close();
+    } catch {}
     this.peers.delete(peerId);
     this._syncStatsTimer();
   }

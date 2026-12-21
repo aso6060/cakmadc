@@ -311,6 +311,7 @@ export class AudioEngine {
     this.peerOutputs = new Map();
     this.relaySendFn = null;
     this.relayEnabled = false;
+    this._idleSuspendTimer = null;
 
     this.onSpeakingChange = null;
     this.onLevelUpdate = null;
@@ -319,23 +320,44 @@ export class AudioEngine {
     this._onKeyDown = this._handleKeyDown.bind(this);
     this._onKeyUp = this._handleKeyUp.bind(this);
     this._onGesture = this._handleUserGesture.bind(this);
+    this._onBlur = () => { if (this.pttPressed) this.pttPressed = false; };
     window.addEventListener('keydown', this._onKeyDown);
     window.addEventListener('keyup', this._onKeyUp);
     window.addEventListener('pointerdown', this._onGesture, { passive: true });
     window.addEventListener('keydown', this._onGesture, { passive: true });
-    window.addEventListener('blur', () => { if (this.pttPressed) this.pttPressed = false; });
+    window.addEventListener('blur', this._onBlur);
+  }
+
+  _cancelIdleSuspend() {
+    if (this._idleSuspendTimer) {
+      clearTimeout(this._idleSuspendTimer);
+      this._idleSuspendTimer = null;
+    }
+  }
+
+  suspendIfIdle(delayMs = 0) {
+    this._cancelIdleSuspend();
+    const run = () => {
+      this._idleSuspendTimer = null;
+      if (!this.ctx || this.ctx.state !== 'running') return;
+      if (this.rawMicStream || this.isTestingMic || this.relayEnabled || this.peerOutputs.size > 0) return;
+      this.ctx.suspend().catch(() => {});
+    };
+    if (delayMs > 0) this._idleSuspendTimer = setTimeout(run, delayMs);
+    else run();
   }
 
   _handleUserGesture() {
-    if (!this.ctx && this.settings.soundEffects) {
-      this.ensureContext();
-    } else if (this.ctx && this.ctx.state === 'suspended') {
-      this.ctx.resume().catch(() => {});
+    if (this.rawMicStream || this.peerOutputs.size > 0 || this.relayEnabled) {
+      if (this.ctx && this.ctx.state === 'suspended') {
+        this.ctx.resume().catch(() => {});
+      }
+      this.unlockAllPeerAudio();
     }
-    this.unlockAllPeerAudio();
   }
 
   ensureContext() {
+    this._cancelIdleSuspend();
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
       this.ctx = new AC({ latencyHint: 'interactive' });
@@ -472,11 +494,17 @@ export class AudioEngine {
   }
 
   releaseMicrophone() {
-    this.setRelayTransport(false);
+    this.setRelayTransport(false, null);
     this.setMeterActive(false);
     this.setTestLoopback(false);
+    if (this.pttReleaseTimer) {
+      clearTimeout(this.pttReleaseTimer);
+      this.pttReleaseTimer = null;
+    }
+    this.pttPressed = false;
     this._stopRawMic();
     this.isSpeaking = false;
+    this.suspendIfIdle(600);
   }
 
   _buildInputGraph() {
@@ -854,6 +882,7 @@ export class AudioEngine {
       } else {
         ctx.resume().then(trigger).catch(() => {});
       }
+      this.suspendIfIdle(1800);
     } catch {}
   }
 
