@@ -523,6 +523,23 @@ function createSeseGelServer(options = {}) {
         return;
       }
 
+      if (data.type === 'leave-server') {
+        const targetSid = sanitizeId(data.serverId) || currentServerId;
+        const lRes = store.leaveServer(targetSid, selfUser.id);
+        if (!lRes.ok) {
+          sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: lRes.error });
+          return;
+        }
+        if (targetSid === currentServerId) detachFromRoom();
+        sendJson(ws, {
+          type: 'server-left',
+          serverId: targetSid,
+          serverName: lRes.serverName,
+          servers: store.getUserServers(selfUser.id),
+        });
+        return;
+      }
+
       if (data.type === 'get-messages') {
         const targetServerId = sanitizeId(data.serverId) || currentServerId;
         const targetChannelId = sanitizeId(data.channelId) || currentTextChannelId || 'genel';
@@ -579,24 +596,27 @@ function createSeseGelServer(options = {}) {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
         const perm = store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY);
         if (!perm.ok) return;
-        sendJson(ws, { type: 'invites-list', serverId: targetSid, isOwner: perm.isOwner, invites: store.listServerInvites(targetSid) });
+        const isOwner = perm.server.owner_id === selfUser.id;
+        sendJson(ws, { type: 'invites-list', serverId: targetSid, isOwner, invites: store.listServerInvites(targetSid) });
       } else if (data.type === 'create-invite') {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
         const perm = store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY);
         if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
+        const isOwner = perm.server.owner_id === selfUser.id;
         const inv = store.createInvite({
           serverId: targetSid,
           createdBy: selfUser.id,
           expiresInHours: data.expiresInHours != null ? Number(data.expiresInHours) : 168,
           maxUses: data.maxUses != null ? Number(data.maxUses) : null,
         });
-        sendJson(ws, { type: 'invite-created', serverId: targetSid, isOwner: perm.isOwner, invite: inv, invites: store.listServerInvites(targetSid) });
+        sendJson(ws, { type: 'invite-created', serverId: targetSid, isOwner, invite: inv, invites: store.listServerInvites(targetSid) });
       } else if (data.type === 'revoke-invite') {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
         const perm = store.hasServerPerm(targetSid, selfUser.id, PERM_MANAGE_INVITES);
         if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
+        const isOwner = perm.server.owner_id === selfUser.id;
         store.revokeInvite(targetSid, data.code);
-        sendJson(ws, { type: 'invites-list', serverId: targetSid, isOwner: perm.isOwner, invites: store.listServerInvites(targetSid) });
+        sendJson(ws, { type: 'invites-list', serverId: targetSid, isOwner, invites: store.listServerInvites(targetSid) });
       } else if (data.type === 'join-channel') {
         const { voiceChannels } = store.getServerChannels(currentServerId);
         const reqCh = sanitizeId(data.channelId);

@@ -676,7 +676,8 @@ function openGroupContextMenu(e, srv, highlightEl = null) {
 
   const isOwn = Boolean(srv.isOwner);
   els.gCtxIcon.classList.toggle('hidden', !isOwn);
-  els.gCtxRemove.classList.toggle('hidden', !isOwn);
+  els.gCtxRemove.classList.remove('hidden');
+  els.gCtxRemove.textContent = isOwn ? 'Sunucuyu Sil' : 'Sunucudan Ayrıl';
   els.gCtxMenu.classList.remove('hidden');
   replayCtxAnimation(els.gCtxMenu);
   const x = Math.min(e.clientX, window.innerWidth - 246);
@@ -1704,12 +1705,14 @@ function openWs() {
         showToast(`Yeni davet kodu üretildi: ${msg.invite.code}`, 'success');
       }
       renderInvitesList(msg.serverId, msg.invites || [], Boolean(msg.isOwner));
-    } else if (msg.type === 'server-deleted' || msg.type === 'kicked') {
+    } else if (msg.type === 'server-deleted' || msg.type === 'kicked' || msg.type === 'server-left') {
       const wasActive = msg.serverId === state.groupId;
       state.servers = Array.isArray(msg.servers) ? msg.servers : [];
       const notice = msg.type === 'kicked'
         ? `"${msg.serverName || 'Sunucu'}" sunucusundan çıkarıldın.`
-        : `"${msg.serverName || 'Sunucu'}" silindi.`;
+        : msg.type === 'server-left'
+          ? `"${msg.serverName || 'Sunucu'}" sunucusundan ayrıldın.`
+          : `"${msg.serverName || 'Sunucu'}" silindi.`;
       showToast(notice, msg.type === 'kicked' ? 'error' : '');
       if (wasActive) {
         leaveVoiceChannel(false);
@@ -2077,13 +2080,18 @@ function formatInviteExpiry(expiresAt) {
 
 function renderInvitesList(serverId, invites, canRevoke) {
   if (state.inviteModalServerId && state.inviteModalServerId !== serverId) return;
-  const activeInvites = (invites || []).filter((i) => !i.revoked && (!i.expires_at || i.expires_at > Date.now()));
+  const now = Date.now();
+  const activeInvites = (invites || []).filter((i) => {
+    const exp = i.expiresAt ?? i.expires_at ?? null;
+    return !i.revoked && (!exp || exp > now);
+  });
   if (activeInvites.length === 0) {
     els.inviteList.innerHTML = '<p class="muted-small">Aktif davet kodu yok. Yukarıdan yeni bir kod üretebilirsin.</p>';
     return;
   }
   const frag = document.createDocumentFragment();
   for (const inv of activeInvites) {
+    const exp = inv.expiresAt ?? inv.expires_at ?? null;
     const row = document.createElement('div');
     row.className = 'invite-item';
 
@@ -2094,7 +2102,7 @@ function renderInvitesList(serverId, invites, canRevoke) {
     pill.textContent = inv.code;
     const meta = document.createElement('span');
     meta.className = 'invite-meta';
-    meta.textContent = `${formatInviteExpiry(inv.expires_at)} • ${inv.uses || 0} kullanım`;
+    meta.textContent = `${formatInviteExpiry(exp)} • ${inv.uses || 0} kullanım`;
     top.append(pill, meta);
 
     const actions = document.createElement('div');
@@ -2761,13 +2769,22 @@ function bindEvents() {
   els.gCtxRemove.addEventListener('click', async () => {
     const srv = state.groupCtxTarget;
     closeAllContextMenus();
-    if (!srv || !srv.isOwner) return;
-    const ok = await openConfirmModal({
-      title: 'Sunucuyu Sil',
-      message: `"${srv.name}" sunucusu, tüm kanalları ve mesajları kalıcı olarak silinecek. Bu işlem geri alınamaz.`,
-      confirmText: 'Kalıcı Olarak Sil',
-    });
-    if (ok) wsSend({ type: 'delete-server', serverId: srv.id });
+    if (!srv) return;
+    if (srv.isOwner) {
+      const ok = await openConfirmModal({
+        title: 'Sunucuyu Sil',
+        message: `"${srv.name}" sunucusu, tüm kanalları ve mesajları kalıcı olarak silinecek. Bu işlem geri alınamaz.`,
+        confirmText: 'Kalıcı Olarak Sil',
+      });
+      if (ok) wsSend({ type: 'delete-server', serverId: srv.id });
+    } else {
+      const ok = await openConfirmModal({
+        title: 'Sunucudan Ayrıl',
+        message: `"${srv.name}" sunucusundan ayrılmak istediğine emin misin? Tekrar girmek için davet kodu gerekecek.`,
+        confirmText: 'Sunucudan Ayrıl',
+      });
+      if (ok) wsSend({ type: 'leave-server', serverId: srv.id });
+    }
   });
 
   // Sidebar server & channel controls (owner-verified server-side)
@@ -3074,13 +3091,13 @@ function bindEvents() {
   els.setSfxVol.addEventListener('input', () => applySetting({ sfxVolume: Number(els.setSfxVol.value) }));
   els.setSfxVol.addEventListener('change', () => audioEngine.playSound('click'));
   els.setBitrate.addEventListener('change', () => applySetting({ audioBitrate: Number(els.setBitrate.value) }));
-  els.setVidDev.addEventListener('change', () => {
-    applySetting({ videoDeviceId: els.setVidDev.value });
-    if (state.camOn) { stopCamera(); toggleCamera(); }
+  els.setVidDev.addEventListener('change', async () => {
+    await applySetting({ videoDeviceId: els.setVidDev.value });
+    if (state.camOn) { stopCamera(); await toggleCamera(); }
   });
-  els.setVidQ.addEventListener('change', () => {
-    applySetting({ videoQuality: els.setVidQ.value });
-    if (state.camOn) { stopCamera(); toggleCamera(); }
+  els.setVidQ.addEventListener('change', async () => {
+    await applySetting({ videoQuality: els.setVidQ.value });
+    if (state.camOn) { stopCamera(); await toggleCamera(); }
   });
   els.setScreenQ.addEventListener('change', () => applySetting({ screenQuality: els.setScreenQ.value }));
   els.setChatSounds.addEventListener('change', () => {

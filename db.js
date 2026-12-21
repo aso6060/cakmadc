@@ -279,6 +279,9 @@ function createDatabase(options = {}) {
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `),
     deleteChannel: db.prepare('DELETE FROM channels WHERE server_id = ? AND id = ? AND locked = 0'),
+    deleteChannelMessages: db.prepare('DELETE FROM messages WHERE server_id = ? AND channel_id = ?'),
+    getServerAttachments: db.prepare('SELECT id, disk_path FROM attachments WHERE server_id = ?'),
+    deleteServerAttachments: db.prepare('DELETE FROM attachments WHERE server_id = ?'),
 
     insertInvite: db.prepare(`
       INSERT INTO invites (code, server_id, created_by, created_at, expires_at, max_uses, uses, revoked)
@@ -481,8 +484,20 @@ function createDatabase(options = {}) {
   }
 
   function deleteChannel(serverId, id) {
-    const res = stmts.deleteChannel.run(serverId, id);
-    return { deleted: res.changes > 0, ...getServerChannels(serverId) };
+    let deleted = false;
+    db.exec('BEGIN');
+    try {
+      const res = stmts.deleteChannel.run(serverId, id);
+      deleted = res.changes > 0;
+      if (deleted) {
+        stmts.deleteChannelMessages.run(serverId, id);
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return { deleted, ...getServerChannels(serverId) };
   }
 
   function updateServerMeta(serverId, name, icon) {
@@ -502,12 +517,34 @@ function createDatabase(options = {}) {
     return { ok: res.changes > 0 };
   }
 
+  function leaveServer(serverId, userId) {
+    const srv = stmts.getServer.get(serverId);
+    if (!srv) return { ok: false, error: 'Sunucu bulunamadı.' };
+    if (srv.owner_id === userId) {
+      return { ok: false, error: 'Sunucu sahibi sunucudan ayrılamaz; bunun yerine sunucuyu silebilir.' };
+    }
+    const res = stmts.deleteMembership.run(serverId, userId);
+    if (res.changes === 0) return { ok: false, error: 'Bu sunucunun üyesi değilsin.' };
+    const u = stmts.getUser.get(userId);
+    if (u && u.last_server_id === serverId) {
+      stmts.updateUserLastLoc.run(null, null, Date.now(), userId);
+    }
+    return { ok: true, serverName: srv.name };
+  }
+
   function deleteServer(serverId) {
+    const files = stmts.getServerAttachments.all(serverId);
     db.exec('BEGIN');
     try {
       stmts.clearUsersLastServer.run(serverId);
+      stmts.deleteServerAttachments.run(serverId);
       const res = stmts.deleteServer.run(serverId);
       db.exec('COMMIT');
+      if (res.changes > 0) {
+        for (const f of files) {
+          if (f.disk_path) { try { fs.unlinkSync(f.disk_path); } catch {} }
+        }
+      }
       return res.changes > 0;
     } catch (err) {
       db.exec('ROLLBACK');
@@ -642,6 +679,7 @@ function createDatabase(options = {}) {
     deleteChannel,
     updateServerMeta,
     kickMember,
+    leaveServer,
     deleteServer,
     createInvite,
     listServerInvites,
