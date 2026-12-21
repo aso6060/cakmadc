@@ -801,3 +801,15 @@ input[type="range"]::-webkit-slider-thumb:hover {
   .server-sidebar { width: 205px; }
   .setting-grid-2 { grid-template-columns: 1fr; }
 }
+
+/* Off-screen chat row layout/paint skipping & pause animations when hidden in system tray */
+.chat-msg {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 52px;
+}
+body.app-hidden *,
+body.app-hidden *::before,
+body.app-hidden *::after {
+  animation-play-state: paused !important;
+  transition: none !important;
+}

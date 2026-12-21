@@ -1,5 +1,5 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=8';
-import { WebRTCMesh } from './webrtc.js?v=8';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=9';
+import { WebRTCMesh } from './webrtc.js?v=9';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -22,6 +22,7 @@ const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
 
 // Tek sabit sunucu adresi (kullanıcı elle adres girmez)
 const DEFAULT_CLOUD_SERVER = 'https://cakmadc-kabw.onrender.com';
+const MAX_CHAT_DOM = 80;
 const TEXT_DECODER = new TextDecoder();
 
 const isTauri = Boolean(window.__TAURI__ && window.__TAURI__.core);
@@ -314,11 +315,13 @@ const state = {
   streamWatcherCount: 0,
   chatKey: null, // `${serverId}:${channelId}`
   chatMessages: [],
+  chatWindowStart: 0,
   seenMsgIds: new Set(),
   oldestSeq: null,
   latestSeq: null,
   hasMoreHistory: false,
   loadingOlderHistory: false,
+  appHidden: false,
   uploadingFile: false,
   ctxTargetPeer: null,
   ctxHighlightEl: null,
@@ -1539,6 +1542,33 @@ function scheduleReconnect() {
   }, 2500);
 }
 
+function restartWsPingTimer() {
+  clearInterval(wsPingTimer);
+  if (!ws || ws.readyState !== WebSocket.OPEN) return;
+  const intervalMs = state.appHidden ? 25000 : 5000;
+  wsPingTimer = setInterval(() => wsSend({ type: 'ping', t: Date.now() }), intervalMs);
+}
+
+function setAppHidden(hidden) {
+  const next = Boolean(hidden);
+  if (state.appHidden === next) return;
+  state.appHidden = next;
+  document.body.classList.toggle('app-hidden', next);
+  restartWsPingTimer();
+  if (next) {
+    stopResourcePolling();
+    stopVidPrev();
+    if (!state.activeChannelId) {
+      audioEngine.suspendIfIdle(0);
+    }
+  } else {
+    if (ws && ws.readyState === WebSocket.OPEN) wsSend({ type: 'ping', t: Date.now() });
+    if (!els.modal.classList.contains('hidden') && document.getElementById('tab-resources')?.classList.contains('active')) {
+      startResourcePolling();
+    }
+  }
+}
+
 function handleIncomingInviteCode(rawCode) {
   const code = parseInviteCode(rawCode);
   if (!code) return;
@@ -1594,8 +1624,7 @@ function openWs() {
       muted: state.muted,
       deafened: state.deafened,
     });
-    clearInterval(wsPingTimer);
-    wsPingTimer = setInterval(() => wsSend({ type: 'ping', t: Date.now() }), 5000);
+    restartWsPingTimer();
     wsSend({ type: 'ping', t: Date.now() });
   };
 
@@ -2236,7 +2265,8 @@ async function uploadAndSendFile(file) {
 
 function updateHistoryTopMarker() {
   let banner = els.chatMsgs.querySelector('.chat-history-banner');
-  if (state.hasMoreHistory) {
+  const canLoadMore = state.chatWindowStart > 0 || state.hasMoreHistory;
+  if (canLoadMore) {
     if (!banner) {
       banner = document.createElement('button');
       banner.type = 'button';
@@ -2252,7 +2282,23 @@ function updateHistoryTopMarker() {
 }
 
 function requestOlderMessages() {
-  if (!state.connectedServer || !state.hasMoreHistory || state.loadingOlderHistory || state.oldestSeq == null) return;
+  if (!state.connectedServer || state.loadingOlderHistory) return;
+  // First hydrate from in-memory window before querying SQLite
+  if (state.chatWindowStart > 0) {
+    const nextStart = Math.max(0, state.chatWindowStart - 40);
+    const slice = state.chatMessages.slice(nextStart, state.chatWindowStart);
+    state.chatWindowStart = nextStart;
+    const prevHeight = els.chatMsgs.scrollHeight;
+    const oldBanner = els.chatMsgs.querySelector('.chat-history-banner');
+    if (oldBanner) oldBanner.remove();
+    const frag = document.createDocumentFragment();
+    for (const item of slice) frag.appendChild(buildChatRow(item, false));
+    els.chatMsgs.prepend(frag);
+    updateHistoryTopMarker();
+    els.chatMsgs.scrollTop += Math.max(0, els.chatMsgs.scrollHeight - prevHeight);
+    return;
+  }
+  if (!state.hasMoreHistory || state.oldestSeq == null) return;
   state.loadingOlderHistory = true;
   updateHistoryTopMarker();
   wsSend({
@@ -2321,10 +2367,11 @@ function renderChatHistory() {
   els.chatMsgs.innerHTML = '';
   state.seenMsgIds.clear();
   if (!state.chatMessages || state.chatMessages.length === 0) {
+    state.chatWindowStart = 0;
     els.chatMsgs.innerHTML = '<div class="chat-empty">Sohbete hoş geldin. Soldan bir ses kanalına tıklayıp konuşabilir, buradan mesaj, resim veya dosya paylaşabilirsin.</div>';
     return;
   }
-  const frag = document.createDocumentFragment();
+  const deduped = [];
   for (const item of state.chatMessages) {
     if (item.id && state.seenMsgIds.has(item.id)) continue;
     if (item.id) state.seenMsgIds.add(item.id);
@@ -2332,7 +2379,13 @@ function renderChatHistory() {
       if (state.oldestSeq == null || item.seq < state.oldestSeq) state.oldestSeq = item.seq;
       if (state.latestSeq == null || item.seq > state.latestSeq) state.latestSeq = item.seq;
     }
-    frag.appendChild(buildChatRow(item, false));
+    deduped.push(item);
+  }
+  state.chatMessages = deduped;
+  state.chatWindowStart = Math.max(0, deduped.length - MAX_CHAT_DOM);
+  const frag = document.createDocumentFragment();
+  for (let i = state.chatWindowStart; i < deduped.length; i++) {
+    frag.appendChild(buildChatRow(deduped[i], false));
   }
   els.chatMsgs.appendChild(frag);
   updateHistoryTopMarker();
@@ -2375,8 +2428,18 @@ function appendChat(msg, isLive = false) {
   state.chatMessages.push(msg);
   const empty = els.chatMsgs.querySelector('.chat-empty');
   if (empty) empty.remove();
+  const nearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 140;
   els.chatMsgs.appendChild(buildChatRow(msg, isLive));
-  els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+  if (nearBottom) {
+    const rendered = els.chatMsgs.querySelectorAll('.chat-msg');
+    const excess = rendered.length - MAX_CHAT_DOM;
+    if (excess > 0) {
+      for (let i = 0; i < excess; i++) rendered[i].remove();
+      state.chatWindowStart = Math.min(state.chatMessages.length, state.chatWindowStart + excess);
+      updateHistoryTopMarker();
+    }
+    els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+  }
 }
 
 // ===================== GROUP MODAL =====================
@@ -2640,6 +2703,7 @@ async function initDesktop() {
   if (tauriListen) {
     tauriListen('global-action', (ev) => runShortcutAction(ev.payload));
     tauriListen('deep-link-invite', (ev) => handleIncomingInviteCode(ev.payload));
+    tauriListen('window-visibility', (ev) => setAppHidden(!ev.payload));
   }
   await tauriInvoke('set_close_to_tray', { enabled: audioEngine.settings.closeToTray !== false }).catch(() => {});
   await syncGlobalShortcutsToDesktop();
@@ -2978,7 +3042,7 @@ function bindEvents() {
   els.cropCanvas.addEventListener('pointercancel', endCropDrag);
 
   els.chatMsgs.addEventListener('scroll', () => {
-    if (els.chatMsgs.scrollTop < 60 && state.hasMoreHistory && !state.loadingOlderHistory) {
+    if (els.chatMsgs.scrollTop < 60 && (state.chatWindowStart > 0 || state.hasMoreHistory) && !state.loadingOlderHistory) {
       requestOlderMessages();
     }
   }, { passive: true });
@@ -3172,6 +3236,7 @@ function bindEvents() {
     showToast('Tüm ayarlar ve kısayollar sıfırlandı', 'success');
   });
   navigator.mediaDevices?.addEventListener?.('devicechange', () => populateDevices());
+  document.addEventListener('visibilitychange', () => setAppHidden(document.hidden));
   window.addEventListener('online', () => {
     if (state.session && (!ws || ws.readyState !== WebSocket.OPEN)) {
       openWs();
