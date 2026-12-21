@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=10';
-import { WebRTCMesh } from './webrtc.js?v=10';
-import { MusicPlayer } from './music-player.js?v=10';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=11';
+import { WebRTCMesh } from './webrtc.js?v=11';
+import { MusicPlayer } from './music-player.js?v=11';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -1023,7 +1023,7 @@ function renderTextChannels() {
   const activeCh = state.textChannels.find((c) => c.id === state.activeTextChannelId) || state.textChannels[0];
   if (activeCh) {
     els.headerChannelName.textContent = activeCh.name;
-    els.chatIn.placeholder = `#${activeCh.name} kanalına mesaj yaz veya /çal <şarkı>, /ara, /radyo...`;
+    els.chatIn.placeholder = `#${activeCh.name} kanalına yaz veya /play /çal <şarkı veya link>...`;
   }
 
   for (const ch of state.textChannels) {
@@ -1669,10 +1669,10 @@ function handleMusicSlashCommand(rawText) {
   const cmdRaw = (sp === -1 ? trimmed : trimmed.slice(0, sp)).toLowerCase();
   const arg = sp === -1 ? '' : trimmed.slice(sp + 1).trim();
 
-  if (cmdRaw === '/ses') {
+  if (cmdRaw === '/ses' || cmdRaw === '/vol' || cmdRaw === '/volume') {
     const val = Number(arg);
     if (!arg || !Number.isFinite(val) || val < 0 || val > 100) {
-      showToast('Kullanım: /ses 0-100 (sadece senin için müzik sesi)', 'error');
+      showToast('Kullanım: /ses 0-100 veya /vol 0-100 (sadece senin için müzik sesi)', 'error');
       return true;
     }
     initMusicPlayer();
@@ -1683,33 +1683,33 @@ function handleMusicSlashCommand(rawText) {
     return true;
   }
 
-  if (cmdRaw === '/çal' || cmdRaw === '/cal') {
-    if (!arg) { showToast('Kullanım: /çal <şarkı adı veya link>', 'error'); return true; }
+  if (cmdRaw === '/çal' || cmdRaw === '/cal' || cmdRaw === '/play' || cmdRaw === '/p') {
+    if (!arg) { showToast('Kullanım: /play <şarkı adı veya link> veya /çal <şarkı>', 'error'); return true; }
     wsSend({ type: 'music-play', query: arg });
     return true;
   }
-  if (cmdRaw === '/ara') {
-    if (!arg) { showToast('Kullanım: /ara <şarkı adı>', 'error'); return true; }
+  if (cmdRaw === '/ara' || cmdRaw === '/search') {
+    if (!arg) { showToast('Kullanım: /ara <şarkı adı> veya /search <şarkı>', 'error'); return true; }
     wsSend({ type: 'music-search', query: arg });
     return true;
   }
-  if (cmdRaw === '/radyo') {
+  if (cmdRaw === '/radyo' || cmdRaw === '/radio') {
     wsSend({ type: 'music-radio', query: arg });
     return true;
   }
-  if (cmdRaw === '/duraklat') {
+  if (cmdRaw === '/duraklat' || cmdRaw === '/pause') {
     wsSend({ type: 'music-pause' });
     return true;
   }
-  if (cmdRaw === '/devam') {
+  if (cmdRaw === '/devam' || cmdRaw === '/resume') {
     wsSend({ type: 'music-resume' });
     return true;
   }
-  if (cmdRaw === '/geç' || cmdRaw === '/gec') {
+  if (cmdRaw === '/geç' || cmdRaw === '/gec' || cmdRaw === '/skip' || cmdRaw === '/next') {
     wsSend({ type: 'music-skip' });
     return true;
   }
-  if (cmdRaw === '/sıra' || cmdRaw === '/sira') {
+  if (cmdRaw === '/sıra' || cmdRaw === '/sira' || cmdRaw === '/queue' || cmdRaw === '/q') {
     if (!state.musicState || !state.musicState.current) {
       showToast('Bu ses odasında çalan veya sırada bekleyen parça yok');
       return true;
@@ -1720,7 +1720,7 @@ function handleMusicSlashCommand(rawText) {
     showToast(`Çalan: ${state.musicState.current.title} • Sırada ${qLen} parça`);
     return true;
   }
-  if (cmdRaw === '/dur') {
+  if (cmdRaw === '/dur' || cmdRaw === '/stop') {
     wsSend({ type: 'music-stop' });
     return true;
   }
