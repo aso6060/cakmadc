@@ -95,6 +95,7 @@ mod win_native {
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
     const INVALID_HANDLE_VALUE: isize = -1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_VM_COUNTERS: u32 = 3;
     const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
@@ -289,6 +290,48 @@ mod win_native {
         unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
     }
 
+    pub fn trim_tree_working_sets() {
+        trim_working_set();
+        let self_pid = std::process::id();
+        let mut all_procs: Vec<(u32, u32)> = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE && snap != 0 {
+                let mut pe: ProcessEntry32W = zeroed();
+                pe.dw_size = size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut pe) != 0 {
+                    loop {
+                        all_procs.push((pe.th32_process_id, pe.th32_parent_process_id));
+                        if Process32NextW(snap, &mut pe) == 0 { break; }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        let mut tree: HashSet<u32> = HashSet::new();
+        tree.insert(self_pid);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (pid, ppid) in &all_procs {
+                if tree.contains(ppid) && !tree.contains(pid) {
+                    tree.insert(*pid);
+                    changed = true;
+                }
+            }
+        }
+        for pid in tree {
+            if pid == self_pid { continue; }
+            let h = unsafe { OpenProcess(PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h != 0 {
+                unsafe {
+                    let _ = SetProcessWorkingSetSize(h, usize::MAX, usize::MAX);
+                    CloseHandle(h);
+                }
+            }
+        }
+    }
+
     fn ft_to_u64(ft: &FileTime) -> u64 { ((ft.high as u64) << 32) | (ft.low as u64) }
 
     fn query_cmd_line(h: isize) -> String {
@@ -412,6 +455,7 @@ mod win_native {
     pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, String> { Ok(cipher.to_vec()) }
     pub fn register_custom_protocols() {}
     pub fn trim_working_set() {}
+    pub fn trim_tree_working_sets() {}
     pub fn collect_snapshot(_prev: &mut HashMap<u32, (u64, Instant)>) -> ResourceSnapshot {
         ResourceSnapshot { total_ram_mb: 0.0, total_cpu_pct: 0.0, logical_cores: 1, process_count: 0, processes: vec![] }
     }
@@ -424,7 +468,15 @@ fn bring_to_front(app: &AppHandle) {
         let _ = w.set_always_on_top(true);
         let _ = w.set_focus();
         let _ = w.set_always_on_top(false);
+        let _ = app.emit("window-visibility", true);
     }
+}
+
+fn schedule_tray_trim() {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(350));
+        win_native::trim_tree_working_sets();
+    });
 }
 
 #[tauri::command]
@@ -476,8 +528,9 @@ fn win_toggle_maximize(window: tauri::WebviewWindow) {
 #[tauri::command]
 fn win_hide_to_tray(app: AppHandle, window: tauri::WebviewWindow, pref: State<'_, CloseToTray>) {
     if pref.0.load(Ordering::Relaxed) {
+        let _ = app.emit("window-visibility", false);
         let _ = window.hide();
-        win_native::trim_working_set();
+        schedule_tray_trim();
     } else {
         app.exit(0);
     }
@@ -606,8 +659,9 @@ pub fn run() {
                     if let WindowEvent::CloseRequested { api, .. } = ev {
                         if close_pref_win.load(Ordering::Relaxed) {
                             api.prevent_close();
+                            let _ = ah_close.emit("window-visibility", false);
                             let _ = wc.hide();
-                            win_native::trim_working_set();
+                            schedule_tray_trim();
                         } else {
                             ah_close.exit(0);
                         }
