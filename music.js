@@ -263,8 +263,10 @@ function findRadioPreset(raw) {
   const norm = normalizeTr(raw);
   if (!norm) return null;
   for (const r of RADIO_PRESETS) {
-    if (normalizeTr(r.id) === norm || normalizeTr(r.name) === norm) return r;
-    if (r.aliases.some((a) => normalizeTr(a) === norm || norm.includes(normalizeTr(a)))) return r;
+    if (normalizeTr(r.id) === norm || normalizeTr(r.name) === norm || r.aliases.some((a) => normalizeTr(a) === norm)) return r;
+  }
+  for (const r of RADIO_PRESETS) {
+    if (r.aliases.some((a) => norm.includes(normalizeTr(a)))) return r;
   }
   return null;
 }
