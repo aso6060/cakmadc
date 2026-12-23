@@ -49,14 +49,15 @@ const AUDIO_EXT_RE = /\.(mp3|m4a|ogg|opus|wav|aac|flac|weba)(\?.*)?$/i;
 
 const RADIO_PRESETS = [
   { id: 'powerturk', name: 'PowerTürk FM', aliases: ['powerturk', 'power turk', 'powerturk fm'], url: 'https://live.powerapp.com.tr/powerturk/mpeg/icecast.audio' },
-  { id: 'powerfm', name: 'Power FM', aliases: ['powerfm', 'power fm'], url: 'https://live.powerapp.com.tr/powerfm/mpeg/icecast.audio' },
-  { id: 'kralpop', name: 'Kral Pop Radyo', aliases: ['kralpop', 'kral pop'], url: 'https://ssldyg.radyotvonline.com/smil/smil:kralpop.smil/playlist.m3u8' },
-  { id: 'kralfm', name: 'Kral FM', aliases: ['kralfm', 'kral fm'], url: 'https://dygedge.radyotvonline.net/kralfm/live/kralfm' },
-  { id: 'joyturk', name: 'JoyTürk', aliases: ['joyturk', 'joy turk'], url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/JOY_TURK.mp3' },
-  { id: 'metrofm', name: 'Metro FM', aliases: ['metrofm', 'metro fm'], url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/METRO_FM.mp3' },
-  { id: 'virgin', name: 'Virgin Radio Türkiye', aliases: ['virgin', 'virgin radio'], url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/VIRGIN_RADIO.mp3' },
-  { id: 'superfm', name: 'Süper FM', aliases: ['superfm', 'super fm', 'süper fm'], url: 'https://playerservices.streamtheworld.com/api/livestream-redirect/SUPER_FM.mp3' },
+  { id: 'powerfm', name: 'Power FM', aliases: ['powerfm', 'power fm'], url: 'https://live.powerapp.com.tr/powerfmadver/mpeg/icecast.audio' },
+  { id: 'powerturkslow', name: 'PowerTürk Slow', aliases: ['powerturkslow', 'power slow', 'slow'], url: 'https://listen.powerapp.com.tr/powerturkslow/mpeg/icecast.audio' },
+  { id: 'powerpop', name: 'Power Pop', aliases: ['powerpop', 'power pop'], url: 'https://listen.powerapp.com.tr/powerpop/mpeg/icecast.audio' },
   { id: 'fenomen', name: 'Radyo Fenomen', aliases: ['fenomen', 'radyo fenomen'], url: 'https://live.radyofenomen.com/fenomen/128/icecast.audio' },
+  { id: 'fenomenturk', name: 'Fenomen Türk', aliases: ['fenomenturk', 'fenomen turk'], url: 'https://live.radyofenomen.com/fenomenturk/128/icecast.audio' },
+  { id: 'metrofm', name: 'Metro FM', aliases: ['metrofm', 'metro fm'], url: 'https://22193.live.streamtheworld.com/METRO_FMAAC_SC' },
+  { id: 'virgin', name: 'Virgin Radio Türkiye', aliases: ['virgin', 'virgin radio'], url: 'https://25503.live.streamtheworld.com/VIRGIN_RADIOAAC.aac' },
+  { id: 'joyturk', name: 'JoyTürk', aliases: ['joyturk', 'joy turk'], url: 'https://22733.live.streamtheworld.com/JOY_TURK_SC' },
+  { id: 'superfm', name: 'Süper FM', aliases: ['superfm', 'super fm', 'süper fm'], url: 'https://25603.live.streamtheworld.com/SUPER_FMAAC_SC' },
   { id: 'lofi', name: 'Lofi Beats Radio', aliases: ['lofi', 'lo-fi', 'chill'], url: 'https://play.streamafrica.net/lofiradio' },
 ];
 
@@ -149,6 +150,21 @@ function extractYouTubeVideoId(raw) {
     }
   }
   if (id && /^[a-zA-Z0-9_-]{11}$/.test(id)) return id;
+  return null;
+}
+
+function extractYouTubePlaylistId(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  let u;
+  try { u = new URL(trimmed); } catch { return null; }
+  const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
+  if (host !== 'youtube.com' && host !== 'music.youtube.com' && host !== 'youtu.be') return null;
+  const list = u.searchParams.get('list');
+  if (!list || !/^[a-zA-Z0-9_-]{10,64}$/.test(list)) return null;
+  // Auto-generated RD mixes only work with a seed video; real playlists start with PL, OLAK5uy_, UU, LL, FL, etc.
+  if (u.pathname === '/playlist' || /^(PL|OLAK5uy_|UU|LL|FL|EL)/i.test(list)) return list;
   return null;
 }
 
@@ -538,6 +554,111 @@ function createMusicService(options = {}) {
     };
   }
 
+  async function resolveYouTubePlaylist(playlistId) {
+    const apiKey = getApiKey();
+    if (apiKey) {
+      try {
+        const params = new URLSearchParams({
+          part: 'snippet,contentDetails',
+          playlistId,
+          maxResults: '50',
+          key: apiKey,
+        });
+        const data = await ytFetchJson(`https://www.googleapis.com/youtube/v3/playlistItems?${params.toString()}`);
+        const tracks = [];
+        for (const it of data?.items || []) {
+          const vid = it?.contentDetails?.videoId || it?.snippet?.resourceId?.videoId;
+          if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid)) continue;
+          const sn = it.snippet || {};
+          if (sn.title === 'Private video' || sn.title === 'Deleted video') continue;
+          tracks.push({
+            source: 'youtube',
+            videoId: vid,
+            url: `https://www.youtube.com/watch?v=${vid}`,
+            title: sn.title || 'YouTube Videosu',
+            channel: sn.videoOwnerChannelTitle || sn.channelTitle || 'YouTube',
+            thumbnail: sn.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+            durationSec: 0,
+            viewCount: 0,
+            isLive: false,
+            embeddable: true,
+          });
+        }
+        if (tracks.length > 0) return { ok: true, title: 'YouTube Playlist', tracks };
+      } catch {}
+    }
+
+    // Zero-key InnerTube browse API (supports both 2026 lockupViewModel and playlistVideoRenderer)
+    try {
+      const res = await fetchImpl('https://www.youtube.com/youtubei/v1/browse?prettyPrint=false', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
+        body: JSON.stringify({
+          context: { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'TR' } },
+          browseId: `VL${playlistId}`,
+        }),
+      });
+      if (!res.ok) return { ok: false, error: 'Playlist okunamadı (gizli veya geçersiz olabilir).' };
+      const data = await res.json();
+      const plTitle = data?.metadata?.playlistMetadataRenderer?.title || 'YouTube Playlist';
+      const tracks = [];
+      const seen = new Set();
+      function walk(o) {
+        if (!o || typeof o !== 'object' || tracks.length >= MAX_QUEUE_LEN) return;
+        if (o.lockupViewModel && /^[a-zA-Z0-9_-]{11}$/.test(o.lockupViewModel.contentId || '')) {
+          const lv = o.lockupViewModel;
+          const vid = lv.contentId;
+          if (!seen.has(vid)) {
+            seen.add(vid);
+            const meta = lv.metadata?.lockupMetadataViewModel || {};
+            const title = meta.title?.content || 'YouTube Videosu';
+            const rows = meta.metadata?.contentMetadataViewModel?.metadataRows || [];
+            const channel = rows?.[0]?.metadataParts?.[0]?.text?.content || 'YouTube';
+            tracks.push({
+              source: 'youtube',
+              videoId: vid,
+              url: `https://www.youtube.com/watch?v=${vid}`,
+              title,
+              channel,
+              thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+              durationSec: 0,
+              viewCount: 0,
+              isLive: false,
+              embeddable: true,
+            });
+          }
+          return;
+        }
+        if (o.playlistVideoRenderer && /^[a-zA-Z0-9_-]{11}$/.test(o.playlistVideoRenderer.videoId || '')) {
+          const v = o.playlistVideoRenderer;
+          if (v.isPlayable !== false && !seen.has(v.videoId)) {
+            seen.add(v.videoId);
+            tracks.push({
+              source: 'youtube',
+              videoId: v.videoId,
+              url: `https://www.youtube.com/watch?v=${v.videoId}`,
+              title: (v.title?.runs || []).map((x) => x.text).join('') || v.title?.simpleText || 'YouTube Videosu',
+              channel: v.shortBylineText?.runs?.[0]?.text || 'YouTube',
+              thumbnail: `https://i.ytimg.com/vi/${v.videoId}/mqdefault.jpg`,
+              durationSec: Number(v.lengthSeconds || 0),
+              viewCount: 0,
+              isLive: false,
+              embeddable: true,
+            });
+          }
+          return;
+        }
+        if (Array.isArray(o)) for (const x of o) walk(x);
+        else for (const x of Object.values(o)) walk(x);
+      }
+      walk(data);
+      if (tracks.length === 0) return { ok: false, error: 'Playlist boş veya gizli görünüyor.' };
+      return { ok: true, title: plTitle, tracks };
+    } catch {
+      return { ok: false, error: 'Playlist şu an yüklenemedi.' };
+    }
+  }
+
   // ---- PER-VOICE-ROOM STATE MANAGER ----
   const rooms = new Map(); // `${serverId}:${channelId}` -> RoomMusicState
   const roomKey = (serverId, channelId) => `${serverId}:${channelId}`;
@@ -682,6 +803,38 @@ function createMusicService(options = {}) {
   async function handlePlayInput(serverId, channelId, rawInput, userId, requesterName, onBroadcast) {
     const input = String(rawInput || '').trim();
     if (!input) return { ok: false, error: 'Şarkı adı veya link yaz: /çal <şarkı veya link>' };
+
+    // 0) YouTube Playlist linki mi? (Tüm şarkıları sıraya diz!)
+    const plId = extractYouTubePlaylistId(input);
+    if (plId) {
+      const vCheck = validateExternalHttpUrl(input);
+      if (!vCheck.ok) return vCheck;
+      const plRes = await resolveYouTubePlaylist(plId);
+      if (!plRes.ok) return plRes;
+      const r = getOrCreateRoom(serverId, channelId);
+      clearEmptyTimer(r);
+      let added = 0;
+      let startedFirst = false;
+      for (const item of plRes.tracks) {
+        const track = { ...item, requestedBy: requesterName, candidates: [item], candidateIndex: 0 };
+        if (!r.current || r.status === 'idle') {
+          r.current = { ...track, instanceId: crypto.randomBytes(6).toString('hex') };
+          r.status = 'playing';
+          r.startedAt = Date.now();
+          r.pausedAtSec = 0;
+          scheduleTrackEnd(r, onBroadcast);
+          startedFirst = true;
+          added++;
+        } else if (r.queue.length < MAX_QUEUE_LEN) {
+          r.queue.push({ ...track, instanceId: crypto.randomBytes(6).toString('hex') });
+          added++;
+        } else {
+          break;
+        }
+      }
+      onBroadcast(r);
+      return { ok: true, isPlaylist: true, playlistTitle: plRes.title, addedCount: added, queued: !startedFirst, track: serializeTrack(r.current) };
+    }
 
     // 1) YouTube linki mi? (search.list ÇAĞIRMA!)
     const ytId = extractYouTubeVideoId(input);
@@ -987,6 +1140,7 @@ function createMusicService(options = {}) {
     RADIO_PRESETS,
     searchYouTube,
     resolveYouTubeLink,
+    resolveYouTubePlaylist,
     handlePlayInput,
     handleRadioInput,
     handlePickSearchResult,
@@ -1015,6 +1169,7 @@ module.exports = {
   normalizeTr,
   validateExternalHttpUrl,
   extractYouTubeVideoId,
+  extractYouTubePlaylistId,
   parseIsoDurationSec,
   rankAndFilterVideos,
   findRadioPreset,

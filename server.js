@@ -22,14 +22,9 @@ const MAX_PEERS_PER_CHANNEL = Number(process.env.MAX_PEERS) || 12;
 const MAX_CHANNELS = 25;
 const PAGE_SIZE = 50;
 const MAX_AVATAR_BYTES = 140 * 1024;
-const MAX_UPLOAD_BYTES = 10 * 1024 * 1024;
+const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
 const SAFE_IMAGE_MIMES = new Set(['image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'image/gif']);
-const BLOCKED_UPLOAD_EXTS = new Set([
-  '.exe', '.bat', '.cmd', '.com', '.msi', '.scr', '.ps1', '.vbs', '.vbe',
-  '.js', '.jse', '.wsf', '.wsh', '.hta', '.pif', '.cpl', '.jar', '.dll',
-  '.reg', '.html', '.htm', '.svg',
-]);
 const sanitizeName = (r) => (typeof r === 'string' ? r.trim().replace(/\s+/g, ' ').slice(0, 24) : '') || 'Misafir';
 const sanitizeTitle = (r) => (typeof r === 'string' ? r.trim().replace(/\s+/g, ' ').slice(0, 28) : '');
 const sanitizeAvatar = (r) => (typeof r === 'string' && r.startsWith('data:image/') && r.length <= MAX_AVATAR_BYTES ? r : '');
@@ -216,6 +211,23 @@ function createSeseGelServer(options = {}) {
     res.json({ ok: true });
   });
 
+  // Render Free disk sıfırlanırsa istemcinin kendi PC'sindeki yedeği sunucuya geri yükler (var olan hesabı/sunucuyu asla ezmez)
+  app.post('/api/auth/restore-backup', express.json({ limit: '2mb' }), (req, res) => {
+    if (!checkRateLimit(`rst:${getClientIp(req)}`, 10, 60_000)) {
+      return res.status(429).json({ ok: false, error: 'Çok fazla deneme, biraz bekle.' });
+    }
+    const r = store.restoreClientBackup({
+      userId: req.body?.userId,
+      sessionToken: req.body?.sessionToken,
+      name: req.body?.name,
+      avatar: req.body?.avatar,
+      servers: req.body?.servers,
+      messagesByChannel: req.body?.messagesByChannel,
+    });
+    if (!r.ok) return res.status(403).json(r);
+    res.json(r);
+  });
+
   app.get('/api/me', (req, res) => {
     const user = store.verifySession(extractBearerToken(req));
     if (!user) return res.status(401).json({ ok: false, code: 'UNAUTHORIZED', error: 'Geçersiz oturum.' });
@@ -232,17 +244,17 @@ function createSeseGelServer(options = {}) {
   app.post('/api/upload', (req, res, next) => {
     const cl = Number(req.headers['content-length'] || 0);
     if (cl > MAX_UPLOAD_BYTES) {
-      return res.status(413).json({ ok: false, error: 'Dosya en fazla 10 MB olabilir.' });
+      return res.status(413).json({ ok: false, error: 'Dosya en fazla 25 MB olabilir.' });
     }
     next();
-  }, express.raw({ type: '*/*', limit: '10mb' }), (req, res) => {
+  }, express.raw({ type: '*/*', limit: '25mb' }), (req, res) => {
     const user = store.verifySession(extractBearerToken(req));
     if (!user) return res.status(401).json({ ok: false, error: 'Oturum gerekli.' });
-    if (!checkRateLimit(`up:${user.id}`, 10, 60_000)) {
+    if (!checkRateLimit(`up:${user.id}`, 15, 60_000)) {
       return res.status(429).json({ ok: false, code: 'RATE_LIMITED', error: 'Çok hızlı dosya yüklüyorsun. Lütfen bekle.' });
     }
     if (!Buffer.isBuffer(req.body) || req.body.length === 0) return res.status(400).json({ ok: false, error: 'Dosya boş.' });
-    if (req.body.length > MAX_UPLOAD_BYTES) return res.status(413).json({ ok: false, error: 'Dosya en fazla 10 MB olabilir.' });
+    if (req.body.length > MAX_UPLOAD_BYTES) return res.status(413).json({ ok: false, error: 'Dosya en fazla 25 MB olabilir.' });
 
     const serverId = sanitizeId(req.headers['x-server-id']);
     const mem = store.hasServerPerm(serverId, user.id, PERM_SEND_MESSAGES);
@@ -251,14 +263,7 @@ function createSeseGelServer(options = {}) {
     let rawName = 'dosya';
     try { rawName = decodeURIComponent(String(req.headers['x-file-name'] || 'dosya')); } catch {}
     const name = sanitizeFilename(rawName);
-    const ext = path.extname(name).toLowerCase();
-    if (BLOCKED_UPLOAD_EXTS.has(ext)) {
-      return res.status(415).json({ ok: false, code: 'UNSAFE_FILE_TYPE', error: `Güvenlik nedeniyle ${ext} türünde dosya yüklenemez.` });
-    }
     const mime = String(req.headers['x-file-type'] || 'application/octet-stream').split(';')[0].trim().slice(0, 80) || 'application/octet-stream';
-    if (mime.toLowerCase().includes('svg') || mime.toLowerCase().includes('html') || mime.toLowerCase().includes('javascript')) {
-      return res.status(415).json({ ok: false, code: 'UNSAFE_FILE_TYPE', error: 'Güvenlik nedeniyle bu dosya türü yüklenemez.' });
-    }
     const isImage = SAFE_IMAGE_MIMES.has(mime.toLowerCase());
     const id = crypto.randomBytes(8).toString('hex');
     const diskPath = path.join(store.uploadsDir, `${id}.bin`);
@@ -891,6 +896,8 @@ function createSeseGelServer(options = {}) {
           music.handlePlayInput(srvId, voiceChId, data.query, uid, uName, broadcastMusicRoom).then((res) => {
             if (!res.ok) {
               sendJson(ws, { type: 'error', code: res.code || 'MUSIC_ERROR', message: res.error });
+            } else if (res.isPlaylist) {
+              notifyVoiceMusic(srvId, voiceChId, `Playlist eklendi: ${res.playlistTitle} (${res.addedCount} parça)`);
             } else if (res.queued) {
               sendJson(ws, { type: 'music-notice', channelId: voiceChId, message: `Sıraya eklendi: ${res.track.title}` });
             }

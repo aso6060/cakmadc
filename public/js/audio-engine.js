@@ -180,6 +180,7 @@ class CakmaPlaybackProcessor extends AudioWorkletProcessor {
       this.peers.set(peerId, p);
     }
     p.lastPushFrame = currentFrame;
+    if (typeof volume === 'number' && Number.isFinite(volume)) p.vol = volume;
     const rate = srcRate || 24000;
     const step = rate / this.ctxRate;
     const len = samples.length;
@@ -719,7 +720,7 @@ export class AudioEngine {
     audioEl.srcObject = stream;
     audioEl.style.display = 'none';
     document.body.appendChild(audioEl);
-    const entry = { stream, audioEl, boostSource: null, boostGain: null, volume: initialVolume };
+    const entry = { stream, audioEl, boostSource: null, boostGain: null, volume: initialVolume, directMuted: false };
     this.peerOutputs.set(peerId, entry);
     if (this.settings.outputDeviceId !== 'default' && typeof audioEl.setSinkId === 'function') {
       audioEl.setSinkId(this.settings.outputDeviceId).catch(() => {});
@@ -747,35 +748,36 @@ export class AudioEngine {
   setDirectPeerMuted(peerId, muted) {
     const entry = this.peerOutputs.get(peerId);
     if (!entry || !entry.audioEl) return;
-    if (muted) {
-      entry.audioEl.muted = true;
-      if (entry.boostGain && this.ctx) entry.boostGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.015);
-    } else {
-      this._applyPeerVolume(entry);
-    }
+    entry.directMuted = Boolean(muted);
+    this._applyPeerVolume(entry);
   }
 
   _applyPeerVolume(entry) {
     if (!entry || !entry.audioEl) return;
-    const combined = this.isDeafened
+    const combined = (this.isDeafened || entry.directMuted)
       ? 0
       : (Math.max(0, Math.min(200, entry.volume)) / 100) * (Math.max(0, Math.min(150, this.settings.outputVolume)) / 100);
-    entry.audioEl.muted = combined <= 0.001;
-    entry.audioEl.volume = Math.min(1, combined);
-    const extra = Math.max(0, combined - 1);
-    if (extra > 0.01) {
+
+    // Once a WebRTC MediaStream is attached to WebAudio (>100% boost), Chromium routes it through WebAudio:
+    // keep <audio> playing muted as the WebRTC pump and drive the full 0.0-2.0 gain cleanly via boostGain so lowering back below 100% NEVER drops voice!
+    if (combined > 1.01 && !entry.boostGain) {
       try {
         const ctx = this.ensureContext();
-        if (!entry.boostSource) {
-          entry.boostSource = ctx.createMediaStreamSource(entry.stream);
-          entry.boostGain = ctx.createGain();
-          entry.boostSource.connect(entry.boostGain);
-          entry.boostGain.connect(ctx.destination);
-        }
-        entry.boostGain.gain.setTargetAtTime(extra, ctx.currentTime, 0.02);
+        entry.boostSource = ctx.createMediaStreamSource(entry.stream);
+        entry.boostGain = ctx.createGain();
+        entry.boostSource.connect(entry.boostGain);
+        entry.boostGain.connect(ctx.destination);
       } catch {}
-    } else if (entry.boostGain && this.ctx) {
-      entry.boostGain.gain.setTargetAtTime(0, this.ctx.currentTime, 0.02);
+    }
+
+    if (entry.boostGain && this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      entry.audioEl.muted = true;
+      entry.audioEl.volume = 0;
+      entry.boostGain.gain.setTargetAtTime(combined, this.ctx.currentTime, 0.015);
+    } else {
+      entry.audioEl.muted = combined <= 0.001;
+      entry.audioEl.volume = Math.max(0, Math.min(1, combined));
     }
   }
 

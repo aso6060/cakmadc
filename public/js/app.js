@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=12';
-import { WebRTCMesh } from './webrtc.js?v=12';
-import { MusicPlayer } from './music-player.js?v=12';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=13';
+import { WebRTCMesh } from './webrtc.js?v=13';
+import { MusicPlayer } from './music-player.js?v=13';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -20,6 +20,7 @@ const STORAGE_PROFILE = 'sesegel_profile_v1';
 const STORAGE_SETTINGS = 'sesegel_audio_v1';
 const STORAGE_PEER_VOLS = 'sesegel_peer_vols_v1';
 const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
+const STORAGE_PC_BACKUP = 'cakmadc_pc_backup_v1';
 
 // Tek sabit sunucu adresi (kullanıcı elle adres girmez)
 const DEFAULT_CLOUD_SERVER = 'https://cakmadc-kabw.onrender.com';
@@ -266,6 +267,9 @@ let relayCapCanvas = null;
 let relayCapCtx = null;
 let streamCanvasCtx = null;
 let nickSyncTimer = null;
+let peerVolSaveTimer = null;
+let backupSaveTimer = null;
+let restoreAttemptedForToken = null;
 let relayDecodeBusy = false;
 let resourcePollTimer = null;
 
@@ -725,13 +729,85 @@ function closeAllContextMenus() {
   clearCtxHighlight();
 }
 
+function loadPcBackup() {
+  try {
+    const raw = localStorage.getItem(STORAGE_PC_BACKUP);
+    const d = raw ? JSON.parse(raw) : null;
+    if (d && typeof d === 'object') {
+      return {
+        servers: Array.isArray(d.servers) ? d.servers : [],
+        messagesByChannel: d.messagesByChannel && typeof d.messagesByChannel === 'object' ? d.messagesByChannel : {},
+      };
+    }
+  } catch {}
+  return { servers: [], messagesByChannel: {} };
+}
+
+function schedulePcBackupSave() {
+  if (!state.session) return;
+  clearTimeout(backupSaveTimer);
+  backupSaveTimer = setTimeout(() => {
+    try {
+      const prev = loadPcBackup();
+      const srvMap = new Map(prev.servers.map((s) => [s.id, s]));
+      const nextServers = [];
+      for (const s of state.servers || []) {
+        const old = srvMap.get(s.id) || {};
+        const isCurrent = s.id === state.groupId;
+        nextServers.push({
+          id: s.id,
+          name: s.name,
+          icon: s.icon || old.icon || '',
+          isOwner: Boolean(s.isOwner),
+          textChannels: isCurrent && state.textChannels.length ? state.textChannels : (old.textChannels || []),
+          voiceChannels: isCurrent && state.channels.length ? state.channels : (old.voiceChannels || []),
+        });
+      }
+      const msgsByCh = { ...prev.messagesByChannel };
+      if (state.groupId && state.activeTextChannelId) {
+        const key = `${state.groupId}:${state.activeTextChannelId}`;
+        msgsByCh[key] = (state.chatMessages || [])
+          .filter((m) => m && m.id && m.text)
+          .slice(-80)
+          .map((m) => ({ id: m.id, from: m.from || '', name: m.name || 'Üye', text: m.text, ts: m.ts || Date.now() }));
+      }
+      localStorage.setItem(STORAGE_PC_BACKUP, JSON.stringify({ servers: nextServers, messagesByChannel: msgsByCh }));
+    } catch {}
+  }, 600);
+}
+
+async function tryRestoreFromPcBackup() {
+  if (!state.session || restoreAttemptedForToken === state.session.sessionToken) return false;
+  const bk = loadPcBackup();
+  restoreAttemptedForToken = state.session.sessionToken;
+  try {
+    const res = await fetch(`${SERVER_URL}/api/auth/restore-backup`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        userId: state.session.userId,
+        sessionToken: state.session.sessionToken,
+        name: profile.name || 'Kullanıcı',
+        avatar: profile.avatar || '',
+        servers: bk.servers,
+        messagesByChannel: bk.messagesByChannel,
+      }),
+    });
+    const data = await res.json().catch(() => null);
+    return Boolean(res.ok && data?.ok);
+  } catch {
+    return false;
+  }
+}
+
 function applyContextPeerVolume(v) {
   const m = state.ctxTargetPeer;
   if (!m) return;
   const clamped = Math.max(0, Math.min(200, Math.round(v)));
   const volKey = (m.name || '').toLowerCase();
   savedPeerVolumes[volKey] = clamped;
-  saveJson(STORAGE_PEER_VOLS, savedPeerVolumes);
+  clearTimeout(peerVolSaveTimer);
+  peerVolSaveTimer = setTimeout(() => saveJson(STORAGE_PEER_VOLS, savedPeerVolumes), 180);
   els.ctxVolSlider.value = String(clamped);
   els.ctxVolVal.textContent = `${clamped}%`;
   els.ctxMuteBtn.textContent = clamped === 0 ? 'Sesi Aç' : 'Sustur';
@@ -1901,6 +1977,13 @@ function openWs() {
 
     if (msg.type === 'auth-invalid') {
       stopRetry = true;
+      // Render Free diski sıfırlandıysa bilgisayardaki yerel yedekten hesabı, sunucuları ve mesajları otomatik geri yükle!
+      const restored = await tryRestoreFromPcBackup();
+      if (restored) {
+        showToast('Sunucu yeniden başladı — kayıtların bilgisayarından geri yüklendi!', 'success');
+        openWs();
+        return;
+      }
       await handleInvalidSession(msg.message || 'Oturumun geçersiz veya süresi dolmuş.');
       return;
     }
@@ -2017,6 +2100,7 @@ function openWs() {
       syncProfileUI(false);
       updateControlsUI();
       renderAll();
+      schedulePcBackupSave();
       // İlk açılışta sesli kanala OTOMATİK BAĞLANMA; sadece aktif konuşma sırasında ağ kopup geri gelirse ses kanalına dön
       if (prevCh && state.channels.some((c) => c.id === prevCh)) joinVoiceChannel(prevCh);
     } else if (msg.type === 'text-channel-opened') {
@@ -2045,6 +2129,9 @@ function openWs() {
           ? `"${msg.serverName || 'Sunucu'}" sunucusundan ayrıldın.`
           : `"${msg.serverName || 'Sunucu'}" silindi.`;
       showToast(notice, msg.type === 'kicked' ? 'error' : '');
+      if (msg.type === 'server-deleted' || msg.type === 'server-left') {
+        schedulePcBackupSave();
+      }
       if (wasActive) {
         leaveVoiceChannel(false);
         state.groupId = null;
@@ -2173,6 +2260,7 @@ function openWs() {
         wsSend({ type: 'open-text-channel', channelId: state.textChannels[0].id });
       }
       renderMembers();
+      schedulePcBackupSave();
     } else if (msg.type === 'server-renamed') {
       const targetSrv = state.servers.find((s) => s.id === msg.groupId);
       if (targetSrv) {
@@ -2194,6 +2282,7 @@ function openWs() {
       if (msg.channelId && msg.channelId !== state.activeTextChannelId) return;
       if (msg.id && state.seenMsgIds.has(msg.id)) return;
       appendChat(msg, true);
+      schedulePcBackupSave();
       if (msg.from !== state.selfId) audioEngine.playSound('chat');
     }
   };
@@ -2509,8 +2598,8 @@ function resolveAttachmentUrl(url) {
 
 async function uploadAndSendFile(file) {
   if (!file || state.uploadingFile || !state.connectedServer || !state.session) return;
-  if (file.size > 10 * 1024 * 1024) {
-    showToast('Dosya en fazla 10 MB olabilir', 'error');
+  if (file.size > 25 * 1024 * 1024) {
+    showToast('Dosya en fazla 25 MB olabilir', 'error');
     return;
   }
   state.uploadingFile = true;
@@ -3253,22 +3342,27 @@ function bindEvents() {
     }
   });
   let dragCounter = 0;
-  els.chatDropWrap.addEventListener('dragenter', (e) => {
+  els.serverView.addEventListener('dragenter', (e) => {
+    if (!e.dataTransfer?.types?.includes('Files')) return;
     e.preventDefault();
     dragCounter++;
     els.chatDropOverlay.classList.remove('hidden');
   });
-  els.chatDropWrap.addEventListener('dragover', (e) => e.preventDefault());
-  els.chatDropWrap.addEventListener('dragleave', () => {
+  els.serverView.addEventListener('dragover', (e) => {
+    if (e.dataTransfer?.types?.includes('Files')) e.preventDefault();
+  });
+  els.serverView.addEventListener('dragleave', () => {
     dragCounter = Math.max(0, dragCounter - 1);
     if (dragCounter === 0) els.chatDropOverlay.classList.add('hidden');
   });
-  els.chatDropWrap.addEventListener('drop', (e) => {
+  els.serverView.addEventListener('drop', async (e) => {
     e.preventDefault();
     dragCounter = 0;
     els.chatDropOverlay.classList.add('hidden');
-    const f = e.dataTransfer?.files?.[0];
-    if (f) uploadAndSendFile(f);
+    const files = Array.from(e.dataTransfer?.files || []);
+    for (const f of files.slice(0, 5)) {
+      await uploadAndSendFile(f);
+    }
   });
 
   els.lightboxClose.addEventListener('click', closeLightbox);

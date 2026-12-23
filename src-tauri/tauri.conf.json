@@ -18,6 +18,7 @@
         "minHeight": 540,
         "resizable": true,
         "decorations": false,
+        "dragDropEnabled": false,
         "center": true,
         "backgroundColor": "#0f1117",
         "additionalBrowserArgs": "--enable-low-end-device-mode --force-gpu-mem-available-mb=24 --disable-vulkan --disable-webgl --disable-webgl2 --disable-3d-apis --disable-gpu-shader-disk-cache --disable-features=Translate,MediaRouter,OptimizationHints,BackForwardCache,AutofillServerCommunication,InterestFeedContentSuggestions,Prerender2,HardwareMediaKeyHandling --disable-extensions --disable-default-apps --disable-background-networking --disable-sync --disable-breakpad --disable-crash-reporter --disable-domain-reliability --disable-speech-api --disable-spell-checking --disk-cache-size=4194304 --media-cache-size=4194304 --js-flags=--max-old-space-size=64 --renderer-process-limit=1"

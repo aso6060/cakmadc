@@ -663,6 +663,86 @@ function createDatabase(options = {}) {
     return stmts.getAttachment.get(id);
   }
 
+  function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {} }) {
+    if (!userId || !sessionToken || !/^u_[a-f0-9]{8,32}$/.test(userId) || String(sessionToken).length < 16) {
+      return { ok: false, error: 'Geçersiz yedek verisi.' };
+    }
+    const existingUser = stmts.getUser.get(userId);
+    const existingSess = verifySession(sessionToken);
+    if (existingUser && !existingSess) {
+      return { ok: false, error: 'Kimlik doğrulaması başarısız.' };
+    }
+
+    const now = Date.now();
+    const tokenHash = hashToken(sessionToken);
+    db.exec('BEGIN');
+    try {
+      if (!existingUser) {
+        stmts.insertUser.run(userId, String(name || 'Kullanıcı').slice(0, 24), String(avatar || ''), now, now);
+      }
+      if (!existingSess) {
+        db.prepare('INSERT OR IGNORE INTO sessions (token_hash, user_id, created_at, last_used_at, revoked) VALUES (?, ?, ?, ?, 0)')
+          .run(tokenHash, userId, now, now);
+      }
+
+      let restoredServers = 0;
+      for (const srv of (Array.isArray(servers) ? servers : []).slice(0, 15)) {
+        const sid = String(srv?.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
+        if (!sid) continue;
+        const exSrv = stmts.getServer.get(sid);
+        if (!exSrv) {
+          const sName = String(srv.name || 'ÇakmaDC Sunucusu').slice(0, 28);
+          const sIcon = typeof srv.icon === 'string' && srv.icon.startsWith('data:image/') && srv.icon.length <= 140 * 1024 ? srv.icon : '';
+          const initInvite = generateInviteCode(10);
+          stmts.insertServer.run(sid, sName, sIcon, userId, initInvite, now);
+          stmts.insertRole.run(`${sid}:owner`, sid, 'Kurucu', PERM_OWNER_ALL, 100);
+          stmts.insertRole.run(`${sid}:member`, sid, 'Üye', PERM_MEMBER_DEFAULT, 50);
+          const tChs = Array.isArray(srv.textChannels) && srv.textChannels.length > 0
+            ? srv.textChannels.slice(0, 15)
+            : [{ id: DEFAULT_TEXT_CHANNEL, name: 'genel', locked: true }];
+          tChs.forEach((c, idx) => {
+            const cid = String(c.id || DEFAULT_TEXT_CHANNEL).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || DEFAULT_TEXT_CHANNEL;
+            stmts.insertChannel.run(sid, cid, String(c.name || cid).slice(0, 28), 'text', c.locked || cid === DEFAULT_TEXT_CHANNEL ? 1 : 0, PERM_VIEW_HISTORY, idx);
+          });
+          const vChs = Array.isArray(srv.voiceChannels) && srv.voiceChannels.length > 0
+            ? srv.voiceChannels.slice(0, 15)
+            : [{ id: 'sesli-sohbet', name: 'Sesli Sohbet', locked: true }];
+          vChs.forEach((c, idx) => {
+            const cid = String(c.id || 'sesli-sohbet').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'sesli-sohbet';
+            stmts.insertChannel.run(sid, cid, String(c.name || cid).slice(0, 28), 'voice', c.locked || idx === 0 ? 1 : 0, PERM_VIEW_HISTORY, tChs.length + idx);
+          });
+          stmts.insertMembership.run(sid, userId, `${sid}:owner`, now);
+          stmts.insertInvite.run(initInvite, sid, userId, now, now + 30 * 24 * 3600 * 1000, null);
+          restoredServers++;
+        } else if (!stmts.getMembership.get(sid, userId)) {
+          stmts.insertMembership.run(sid, userId, exSrv.owner_id === userId ? `${sid}:owner` : `${sid}:member`, now);
+        }
+
+        for (const [key, list] of Object.entries(messagesByChannel || {})) {
+          if (!key.startsWith(`${sid}:`) || !Array.isArray(list)) continue;
+          const chId = key.slice(sid.length + 1).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
+          if (!chId) continue;
+          const existingCount = db.prepare('SELECT COUNT(*) AS c FROM messages WHERE server_id = ? AND channel_id = ?').get(sid, chId)?.c || 0;
+          if (existingCount > 0) continue;
+          for (const m of list.slice(-100)) {
+            if (!m || !m.id || !m.text) continue;
+            const authorId = String(m.from || userId).slice(0, 48);
+            if (!stmts.getUser.get(authorId)) {
+              stmts.insertUser.run(authorId, String(m.name || 'Üye').slice(0, 24), '', Number(m.ts) || now, Number(m.ts) || now);
+            }
+            db.prepare('INSERT OR IGNORE INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+              .run(String(m.id).slice(0, 48), sid, chId, authorId, String(m.name || 'Üye').slice(0, 24), '', String(m.text).slice(0, 600), Number(m.ts) || now);
+          }
+        }
+      }
+      db.exec('COMMIT');
+      return { ok: true, restoredServers, servers: getUserServers(userId) };
+    } catch {
+      db.exec('ROLLBACK');
+      return { ok: false, error: 'Yedek geri yüklenemedi.' };
+    }
+  }
+
   return {
     db,
     dataDir,
@@ -704,6 +784,7 @@ function createDatabase(options = {}) {
     getOlderMessages,
     getMissedMessages,
     saveAttachmentRecord,
+    restoreClientBackup,
     getAttachment: (id) => stmts.getAttachment.get(id) || null,
     getStats: () => stmts.countStats.get(),
     close() { try { db.close(); } catch {} },

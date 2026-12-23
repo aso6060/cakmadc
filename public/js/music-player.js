@@ -31,9 +31,9 @@ export class MusicPlayer {
     this.ytLastState = -1;
     this.ytIsAd = false;
 
-    // HTML <audio> for radio & direct audio links
+    // HTML <audio> for radio & direct audio links (preload=none starts live streams faster)
     this.audioEl = document.createElement('audio');
-    this.audioEl.preload = 'auto';
+    this.audioEl.preload = 'none';
     this.audioEl.volume = this.volume / 100;
     this.audioEl.addEventListener('ended', () => {
       if (this.roomState?.current && this.roomState.current.source !== 'youtube') {
