@@ -17,6 +17,18 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 use tokio::io::{AsyncBufReadExt, BufReader};
 
 const SINGLE_INSTANCE_ADDR: &str = "127.0.0.1:47629";
+const ALLOWED_UPDATE_PREFIX: &str = "https://github.com/aso6060/cakmadc/releases/download/";
+
+fn cleanup_old_update_files() {
+    if let Ok(exe) = std::env::current_exe() {
+        let mut old_os = exe.as_os_str().to_os_string();
+        old_os.push(".old");
+        let _ = std::fs::remove_file(PathBuf::from(old_os));
+        let mut new_os = exe.as_os_str().to_os_string();
+        new_os.push(".new");
+        let _ = std::fs::remove_file(PathBuf::from(new_os));
+    }
+}
 
 struct CloseToTray(Arc<AtomicBool>);
 struct CpuTracker(Mutex<HashMap<u32, (u64, Instant)>>);
@@ -563,10 +575,105 @@ fn set_global_shortcuts(app: AppHandle, bindings: Vec<(String, String)>) -> Resu
     Ok(failed)
 }
 
-pub fn run() {
-    let startup_invite = find_invite_in_args();
+#[tauri::command]
+fn get_app_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
 
-    let instance_listener = match StdTcpListener::bind(SINGLE_INSTANCE_ADDR) {
+#[tauri::command]
+async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
+    let url = download_url.trim().to_string();
+    if !url.starts_with(ALLOWED_UPDATE_PREFIX)
+        || !url.to_ascii_lowercase().ends_with(".exe")
+        || url.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err("Geçersiz güncelleme bağlantısı".into());
+    }
+
+    let exe_path = std::env::current_exe().map_err(|e| format!("Uygulama yolu alınamadı: {e}"))?;
+    let mut new_os = exe_path.as_os_str().to_os_string();
+    new_os.push(".new");
+    let new_path = PathBuf::from(new_os);
+
+    let mut old_os = exe_path.as_os_str().to_os_string();
+    old_os.push(".old");
+    let old_path = PathBuf::from(old_os);
+
+    let new_path_dl = new_path.clone();
+    let url_dl = url.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let _ = std::fs::remove_file(&new_path_dl);
+        let mut cmd = std::process::Command::new("curl.exe");
+        cmd.args([
+            "-fSL",
+            "--retry", "2",
+            "--connect-timeout", "15",
+            "--max-time", "180",
+            "-o",
+        ])
+        .arg(&new_path_dl)
+        .arg(&url_dl);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd.status().map_err(|e| format!("İndirme başlatılamadı: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&new_path_dl);
+            return Err("Güncelleme dosyası indirilemedi".into());
+        }
+        let meta = std::fs::metadata(&new_path_dl).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+        if meta.len() < 500_000 {
+            let _ = std::fs::remove_file(&new_path_dl);
+            return Err("İndirilen dosya eksik veya bozuk".into());
+        }
+        let mut head = [0u8; 2];
+        let mut f = std::fs::File::open(&new_path_dl).map_err(|e| e.to_string())?;
+        std::io::Read::read_exact(&mut f, &mut head).map_err(|e| e.to_string())?;
+        if &head != b"MZ" {
+            let _ = std::fs::remove_file(&new_path_dl);
+            return Err("İndirilen dosya geçerli bir Windows uygulaması değil".into());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("İndirme görevi hatası: {e}"))??;
+
+    let _ = std::fs::remove_file(&old_path);
+    std::fs::rename(&exe_path, &old_path).map_err(|e| format!("Mevcut dosya taşınamadı: {e}"))?;
+    if let Err(e) = std::fs::rename(&new_path, &exe_path) {
+        let _ = std::fs::rename(&old_path, &exe_path);
+        return Err(format!("Yeni sürüm yerleştirilemedi: {e}"));
+    }
+
+    let mut restart = std::process::Command::new(&exe_path);
+    restart.arg("--after-update");
+    if let Err(e) = restart.spawn() {
+        return Err(format!("Güncelleme kuruldu ancak yeniden başlatılamadı: {e}"));
+    }
+
+    app.exit(0);
+    Ok(())
+}
+
+pub fn run() {
+    cleanup_old_update_files();
+    let startup_invite = find_invite_in_args();
+    let after_update = std::env::args().any(|a| a == "--after-update");
+
+    let mut bound = StdTcpListener::bind(SINGLE_INSTANCE_ADDR);
+    if bound.is_err() && after_update {
+        for _ in 0..25 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+            bound = StdTcpListener::bind(SINGLE_INSTANCE_ADDR);
+            if bound.is_ok() {
+                break;
+            }
+        }
+    }
+
+    let instance_listener = match bound {
         Ok(l) => {
             let _ = l.set_nonblocking(true);
             Some(l)
@@ -681,7 +788,9 @@ pub fn run() {
             win_hide_to_tray,
             set_close_to_tray,
             get_resource_usage,
-            set_global_shortcuts
+            set_global_shortcuts,
+            get_app_version,
+            install_update
         ])
         .run(tauri::generate_context!())
         .expect("ÇakmaDC başlatılamadı");

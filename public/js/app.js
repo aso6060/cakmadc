@@ -3690,4 +3690,148 @@ function bindEvents() {
     showScreen('lobby');
     els.lobbyNick.focus();
   }
+
+  initAutoUpdater();
 })();
+
+// =========================================================================
+// OTOMATİK GÜNCELLEME (GitHub Releases — aso6060/cakmadc)
+// =========================================================================
+const UPDATE_API_URL = 'https://api.github.com/repos/aso6060/cakmadc/releases/latest';
+let currentAppVersion = '1.0.0';
+let pendingUpdateInfo = null;
+let updateInstalling = false;
+
+function compareSemver(a, b) {
+  const pa = String(a || '0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  const pb = String(b || '0').replace(/^v/i, '').split('.').map((n) => parseInt(n, 10) || 0);
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] || 0) - (pb[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+async function checkForAppUpdate(manual = false) {
+  if (!isTauri) {
+    if (manual) showToast('Tarayıcı sürümü her zaman günceldir', 'success');
+    return;
+  }
+  const statusEl = document.getElementById('settings-update-status');
+  const btnCheck = document.getElementById('btn-check-update');
+  if (manual && statusEl) statusEl.textContent = 'GitHub üzerinden kontrol ediliyor...';
+  if (manual && btnCheck) btnCheck.disabled = true;
+
+  try {
+    const res = await fetch(UPDATE_API_URL, {
+      headers: { Accept: 'application/vnd.github+json' },
+      cache: 'no-store',
+    });
+    if (res.status === 404) {
+      if (statusEl) statusEl.textContent = `Güncel sürüm (v${currentAppVersion})`;
+      if (manual) showToast('Henüz yeni bir sürüm yayınlanmamış', 'success');
+      return;
+    }
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const rel = await res.json();
+    const remoteTag = String(rel.tag_name || '').trim();
+    const remoteVer = remoteTag.replace(/^v/i, '');
+    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const exeAsset =
+      assets.find((a) => /^cakmadc\.exe$/i.test(a.name || '')) ||
+      assets.find((a) => /\.exe$/i.test(a.name || ''));
+
+    if (!remoteVer || !exeAsset || !exeAsset.browser_download_url) {
+      if (statusEl) statusEl.textContent = `Güncel sürüm (v${currentAppVersion})`;
+      if (manual) showToast(`ÇakmaDC güncel (v${currentAppVersion})`, 'success');
+      return;
+    }
+
+    if (compareSemver(remoteVer, currentAppVersion) > 0) {
+      pendingUpdateInfo = {
+        version: remoteVer,
+        tag: remoteTag,
+        notes: String(rel.body || '').split('\n').map((l) => l.trim()).find(Boolean) || 'Yeni özellikler ve düzeltmeler.',
+        url: exeAsset.browser_download_url,
+      };
+      if (statusEl) statusEl.textContent = `Yeni sürüm bulundu: v${remoteVer} (Mevcut: v${currentAppVersion})`;
+      if (btnCheck) btnCheck.textContent = `v${remoteVer} Kur`;
+      const banner = document.getElementById('update-banner');
+      const bTitle = document.getElementById('update-banner-title');
+      const bNotes = document.getElementById('update-banner-notes');
+      if (bTitle) bTitle.textContent = `Yeni sürüm hazır: v${remoteVer}`;
+      if (bNotes) bNotes.textContent = pendingUpdateInfo.notes;
+      if (banner) banner.classList.remove('hidden');
+      if (manual) showToast(`Yeni sürüm hazır: v${remoteVer}`, 'success');
+    } else {
+      pendingUpdateInfo = null;
+      if (statusEl) statusEl.textContent = `Güncel sürümü kullanıyorsun (v${currentAppVersion})`;
+      if (btnCheck) btnCheck.textContent = 'Güncelleme Denetle';
+      if (manual) showToast(`ÇakmaDC zaten güncel (v${currentAppVersion})`, 'success');
+    }
+  } catch (err) {
+    if (manual) {
+      if (statusEl) statusEl.textContent = 'Güncelleme kontrolü başarısız oldu.';
+      showToast('Güncelleme kontrol edilemedi', 'error');
+    }
+  } finally {
+    if (btnCheck) btnCheck.disabled = false;
+  }
+}
+
+async function runAppUpdateInstall() {
+  if (!isTauri || !pendingUpdateInfo || updateInstalling) return;
+  updateInstalling = true;
+  const btnNow = document.getElementById('btn-update-now');
+  const btnCheck = document.getElementById('btn-check-update');
+  const statusEl = document.getElementById('settings-update-status');
+  if (btnNow) { btnNow.disabled = true; btnNow.textContent = 'İndiriliyor...'; }
+  if (btnCheck) { btnCheck.disabled = true; btnCheck.textContent = 'İndiriliyor...'; }
+  if (statusEl) statusEl.textContent = `v${pendingUpdateInfo.version} indiriliyor ve kuruluyor...`;
+  showToast(`v${pendingUpdateInfo.version} indiriliyor, uygulama otomatik yeniden başlayacak...`, 'success');
+
+  try {
+    await tauriInvoke('install_update', { downloadUrl: pendingUpdateInfo.url });
+  } catch (err) {
+    updateInstalling = false;
+    if (btnNow) { btnNow.disabled = false; btnNow.textContent = 'Şimdi Güncelle'; }
+    if (btnCheck) { btnCheck.disabled = false; btnCheck.textContent = `v${pendingUpdateInfo.version} Kur`; }
+    if (statusEl) statusEl.textContent = `Güncelleme hatası: ${err}`;
+    showToast(`Güncelleme kurulamadı: ${err}`, 'error');
+  }
+}
+
+async function initAutoUpdater() {
+  const verEl = document.getElementById('settings-app-version');
+  const cardEl = document.getElementById('update-settings-card');
+  const btnCheck = document.getElementById('btn-check-update');
+  const btnNow = document.getElementById('btn-update-now');
+  const btnLater = document.getElementById('btn-update-later');
+  const banner = document.getElementById('update-banner');
+
+  if (!isTauri) {
+    if (cardEl) cardEl.classList.add('hidden');
+    return;
+  }
+
+  try {
+    const v = await tauriInvoke('get_app_version');
+    if (v) currentAppVersion = String(v);
+  } catch {}
+  if (verEl) verEl.textContent = `v${currentAppVersion}`;
+
+  if (btnCheck) {
+    btnCheck.addEventListener('click', () => {
+      if (pendingUpdateInfo) runAppUpdateInstall();
+      else checkForAppUpdate(true);
+    });
+  }
+  if (btnNow) btnNow.addEventListener('click', () => runAppUpdateInstall());
+  if (btnLater) btnLater.addEventListener('click', () => banner?.classList.add('hidden'));
+
+  // Açılıştan 5 sn sonra sessizce kontrol et, ardından her 30 dakikada bir tekrar kontrol et
+  setTimeout(() => checkForAppUpdate(false), 5000);
+  setInterval(() => {
+    if (!document.hidden && !updateInstalling) checkForAppUpdate(false);
+  }, 30 * 60 * 1000);
+}

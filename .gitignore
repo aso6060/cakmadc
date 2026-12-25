@@ -3,7 +3,16 @@
 backups/
 sunucu-yukle/
 src-tauri/target/
+src-tauri/gen/
 node_modules/
+uploads/
+*.db
+*.db-shm
+*.db-wal
+*.sqlite
 *.exe
+*.exe.old
+*.exe.new
 *.zip
 *.log
+checksum.txt

@@ -704,6 +704,14 @@
               </div>
             </div>
 
+            <div id="update-settings-card" class="sub-card" style="flex-direction:row;align-items:center;justify-content:space-between;gap:12px;">
+              <div>
+                <strong>Uygulama Güncelleme <span id="settings-app-version" class="muted-small" style="margin-left:6px;">v1.0.0</span></strong>
+                <p id="settings-update-status" class="muted-small">GitHub Releases üzerinden yeni sürümler otomatik kontrol edilir.</p>
+              </div>
+              <button type="button" id="btn-check-update" class="btn btn-secondary btn-sm">Güncelleme Denetle</button>
+            </div>
+
             <div class="sub-card" style="flex-direction:row;align-items:center;justify-content:space-between;">
               <div>
                 <strong>Oturum Yönetimi</strong>
@@ -751,6 +759,17 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=13"></script>
+  <div id="update-banner" class="update-banner hidden" role="status" aria-live="polite">
+    <div class="update-banner-text">
+      <strong id="update-banner-title">Yeni sürüm hazır!</strong>
+      <span id="update-banner-notes" class="muted-small"></span>
+    </div>
+    <div class="update-banner-actions">
+      <button type="button" id="btn-update-now" class="btn btn-primary btn-sm">Şimdi Güncelle</button>
+      <button type="button" id="btn-update-later" class="btn btn-ghost btn-sm">Sonra</button>
+    </div>
+  </div>
+
+  <script type="module" src="/js/app.js?v=14"></script>
 </body>
 </html>
