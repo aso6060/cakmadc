@@ -10,16 +10,7 @@ Hafif, düşük RAM tüketimli, **Rust + Tauri (WebView2)** masaüstü ve **Node
 - **Tek Seferlik Giriş (Windows DPAPI):** Şifreli oturum kaydı, `cakmadc://` davet protokolü, PC yedekli otomatik kurtarma.
 - **Otomatik Güncelleme:** GitHub Releases üzerinden yeni sürüm çıktığında tüm PC'ler tek tıkla kendini günceller.
 
-## Yeni Sürüm Yayınlama (Otomatik Güncelleme)
-Repo'ya erişimi olan herkes yeni sürüm çıkarabilir:
 
-1. Değişikliklerini yap.
-2. Klasördeki **`yeni-surum-yayinla.bat`** dosyasına çift tıkla.
-3. Yeni sürüm numarasını (örnek: `1.0.1`) ve kısa notunu yaz.
-4. Betik otomatik olarak sürümü günceller, `main` dalını ve `v1.0.1` etiketini GitHub'a gönderir:
-   - **Render** sunucuyu otomatik günceller.
-   - **GitHub Actions** 3–5 dk içinde Windows için `CakmaDC.exe` dosyasını derleyip **GitHub Release** olarak yayınlar.
-   - Uygulamayı açan herkesin ekranında **"Yeni sürüm hazır"** bildirimi çıkar ve tek tıkla güncellenir.
 
 ## Yerel Geliştirme
 ```bash
