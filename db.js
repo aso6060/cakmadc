@@ -242,6 +242,42 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 5,
+    name: 'forwarded_messages_and_polls',
+    up(db) {
+      const mCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+      if (!mCols.has('forwarded_meta')) db.exec('ALTER TABLE messages ADD COLUMN forwarded_meta TEXT;');
+
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS polls (
+          id TEXT PRIMARY KEY,
+          message_id TEXT NOT NULL UNIQUE,
+          server_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          creator_id TEXT NOT NULL,
+          question TEXT NOT NULL,
+          options_json TEXT NOT NULL,
+          allow_multiple INTEGER NOT NULL DEFAULT 0,
+          expires_at INTEGER,
+          closed INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL,
+          FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_polls_msg ON polls(message_id);
+
+        CREATE TABLE IF NOT EXISTS poll_votes (
+          poll_id TEXT NOT NULL,
+          option_index INTEGER NOT NULL,
+          user_id TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (poll_id, option_index, user_id),
+          FOREIGN KEY (poll_id) REFERENCES polls(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_poll_votes_poll ON poll_votes(poll_id);
+      `);
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
@@ -366,34 +402,38 @@ function createDatabase(options = {}) {
     revokeInvite: db.prepare('UPDATE invites SET revoked = 1 WHERE server_id = ? AND code = ?'),
 
     insertMessage: db.prepare(`
-      INSERT INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at, reply_to_id)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at, reply_to_id, forwarded_meta)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     getMessageById: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
-             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url, a.disk_path AS att_disk_path,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.id = ?
     `),
     getRecentMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ?
       ORDER BY m.seq DESC LIMIT ?
@@ -401,14 +441,16 @@ function createDatabase(options = {}) {
     getOlderMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.seq < ?
       ORDER BY m.seq DESC LIMIT ?
@@ -416,14 +458,16 @@ function createDatabase(options = {}) {
     getMissedMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.seq > ?
       ORDER BY m.seq ASC LIMIT ?
@@ -431,14 +475,16 @@ function createDatabase(options = {}) {
     getMessagesFromSeq: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.seq >= ?
       ORDER BY m.seq ASC LIMIT ?
@@ -446,14 +492,16 @@ function createDatabase(options = {}) {
     getMessagesUpToSeq: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.seq <= ?
       ORDER BY m.seq DESC LIMIT ?
@@ -461,18 +509,31 @@ function createDatabase(options = {}) {
     getPinnedMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
-             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
-             ra.name AS r_att_name
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
+             COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
+             rm.text AS r_text, ra.name AS r_att_name
       FROM messages m
       LEFT JOIN users u ON u.id = m.user_id
       LEFT JOIN attachments a ON a.message_id = m.id
       LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN users ru ON ru.id = rm.user_id
       LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.pinned = 1
       ORDER BY m.pinned_at DESC, m.seq DESC LIMIT 50
     `),
+    insertPoll: db.prepare(`
+      INSERT INTO polls (id, message_id, server_id, channel_id, creator_id, question, options_json, allow_multiple, expires_at, closed, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?)
+    `),
+    getPollById: db.prepare('SELECT * FROM polls WHERE id = ?'),
+    getPollVotes: db.prepare('SELECT poll_id, option_index, user_id FROM poll_votes WHERE poll_id = ? ORDER BY created_at ASC'),
+    hasPollVote: db.prepare('SELECT 1 AS yes FROM poll_votes WHERE poll_id = ? AND option_index = ? AND user_id = ?'),
+    insertPollVote: db.prepare('INSERT OR IGNORE INTO poll_votes (poll_id, option_index, user_id, created_at) VALUES (?, ?, ?, ?)'),
+    deletePollVote: db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND option_index = ? AND user_id = ?'),
+    deleteUserPollVotes: db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?'),
+    closePoll: db.prepare('UPDATE polls SET closed = 1 WHERE id = ? AND server_id = ?'),
     hasOlderThan: db.prepare('SELECT 1 AS yes FROM messages WHERE server_id = ? AND channel_id = ? AND seq < ? LIMIT 1'),
     setMessagePinned: db.prepare('UPDATE messages SET pinned = ?, pinned_at = ?, pinned_by = ? WHERE id = ? AND server_id = ?'),
 
@@ -546,6 +607,43 @@ function createDatabase(options = {}) {
     return Array.from(map.values()).map((x) => ({ emoji: x.emoji, users: x.users, count: x.users.length }));
   }
 
+  function serializePollRow(pollRow, voteRows) {
+    let rawOptions = [];
+    try { rawOptions = JSON.parse(pollRow.options_json || '[]'); } catch {}
+    const votesByIdx = new Map();
+    const uniqueVoters = new Set();
+    for (const v of voteRows || []) {
+      if (!votesByIdx.has(v.option_index)) votesByIdx.set(v.option_index, []);
+      votesByIdx.get(v.option_index).push(v.user_id);
+      uniqueVoters.add(v.user_id);
+    }
+    const totalVotes = (voteRows || []).length;
+    const now = Date.now();
+    const expired = Boolean(pollRow.closed || (pollRow.expires_at && pollRow.expires_at <= now));
+    const options = rawOptions.map((text, idx) => {
+      const voters = votesByIdx.get(idx) || [];
+      return {
+        index: idx,
+        text: String(text || ''),
+        votes: voters.length,
+        voters,
+      };
+    });
+    return {
+      id: pollRow.id,
+      messageId: pollRow.message_id,
+      creatorId: pollRow.creator_id,
+      question: pollRow.question,
+      options,
+      allowMultiple: Boolean(pollRow.allow_multiple),
+      expiresAt: pollRow.expires_at || null,
+      closed: expired,
+      totalVotes,
+      totalVoters: uniqueVoters.size,
+      createdAt: pollRow.created_at,
+    };
+  }
+
   function attachReactions(messages) {
     if (!messages || messages.length === 0) return messages;
     const byId = new Map();
@@ -571,6 +669,27 @@ function createDatabase(options = {}) {
       const m = byId.get(mid);
       if (m) m.reactions = groupReactions(list);
     }
+
+    // Also hydrate attached polls in one batch
+    const pollRows = db
+      .prepare(`SELECT * FROM polls WHERE message_id IN (${placeholders})`)
+      .all(...ids);
+    if (pollRows.length > 0) {
+      const pIds = pollRows.map((p) => p.id);
+      const pPh = pIds.map(() => '?').join(',');
+      const allVotes = db
+        .prepare(`SELECT poll_id, option_index, user_id FROM poll_votes WHERE poll_id IN (${pPh}) ORDER BY created_at ASC`)
+        .all(...pIds);
+      const votesMap = new Map();
+      for (const v of allVotes) {
+        if (!votesMap.has(v.poll_id)) votesMap.set(v.poll_id, []);
+        votesMap.get(v.poll_id).push(v);
+      }
+      for (const pr of pollRows) {
+        const m = byId.get(pr.message_id);
+        if (m) m.poll = serializePollRow(pr, votesMap.get(pr.id) || []);
+      }
+    }
     return messages;
   }
 
@@ -589,12 +708,19 @@ function createDatabase(options = {}) {
       pinnedBy: r.pinned_by || null,
       reactions: [],
     };
+    if (r.forwarded_meta) {
+      try {
+        const fm = JSON.parse(r.forwarded_meta);
+        if (fm && typeof fm === 'object') out.forwarded = fm;
+      } catch {}
+    }
     if (r.reply_to_id) {
       if (r.r_id) {
         out.replyTo = {
           id: r.r_id,
           from: r.r_user_id,
           name: r.r_author_name,
+          avatar: r.r_author_avatar || '',
           text: String(r.r_text || '').slice(0, 140),
           attachmentName: r.r_att_name || '',
           deleted: false,
@@ -604,6 +730,7 @@ function createDatabase(options = {}) {
           id: r.reply_to_id,
           from: '',
           name: 'Silinmiş mesaj',
+          avatar: '',
           text: 'Orijinal mesaj silindi',
           attachmentName: '',
           deleted: true,
@@ -698,6 +825,7 @@ function createDatabase(options = {}) {
       roleName: r.role_name,
       permissions: r.permissions,
       joinedAt: r.joined_at,
+      textChannels: stmts.getChannelsByType.all(r.id, 'text').map((c) => ({ id: c.id, name: c.name })),
     }));
   }
 
@@ -858,7 +986,7 @@ function createDatabase(options = {}) {
     return { ok: true, server: srv, alreadyMember: Boolean(already) };
   }
 
-  function createMessage({ id, serverId, channelId = DEFAULT_TEXT_CHANNEL, userId, authorName, authorAvatar, text, attachmentId = null, replyToId = null, ts = Date.now() }) {
+  function createMessage({ id, serverId, channelId = DEFAULT_TEXT_CHANNEL, userId, authorName, authorAvatar, text, attachmentId = null, replyToId = null, forwardedMeta = null, ts = Date.now() }) {
     const msgId = id || crypto.randomBytes(6).toString('hex');
     let validReplyId = null;
     if (replyToId) {
@@ -867,9 +995,10 @@ function createDatabase(options = {}) {
         validReplyId = target.id;
       }
     }
+    const fwdJson = forwardedMeta ? JSON.stringify(forwardedMeta) : null;
     db.exec('BEGIN');
     try {
-      stmts.insertMessage.run(msgId, serverId, channelId, userId, authorName, authorAvatar || '', text || '', ts, validReplyId);
+      stmts.insertMessage.run(msgId, serverId, channelId, userId, authorName, authorAvatar || '', text || '', ts, validReplyId, fwdJson);
       if (attachmentId) stmts.linkAttachmentToMessage.run(msgId, serverId, attachmentId);
       db.exec('COMMIT');
     } catch (err) {
@@ -879,6 +1008,165 @@ function createDatabase(options = {}) {
     const row = stmts.getMessageById.get(msgId);
     if (!row) return null;
     return attachReactions([rowToMessage(row)])[0];
+  }
+
+  function forwardMessage({ fromServerId, messageId, toServerId, toChannelId, userId, authorName, authorAvatar, note = '' }) {
+    if (!fromServerId || !messageId || !toServerId || !toChannelId || !userId) {
+      return { ok: false, error: 'Geçersiz iletme bilgisi.' };
+    }
+    const srcMem = stmts.getMembership.get(fromServerId, userId);
+    if (!srcMem) return { ok: false, error: 'Kaynak sunucuya erişimin yok.' };
+    const dstAuth = canAccessChannel(toServerId, userId, toChannelId, PERM_SEND_MESSAGES);
+    if (!dstAuth.ok || dstAuth.channel.type !== 'text') {
+      return { ok: false, error: dstAuth.reason || 'Hedef yazı kanalı bulunamadı.' };
+    }
+    const orig = stmts.getMessageById.get(messageId);
+    if (!orig || orig.server_id !== fromServerId) {
+      return { ok: false, error: 'İletilecek mesaj bulunamadı.' };
+    }
+    const srcSrv = stmts.getServer.get(fromServerId);
+    const srcCh = stmts.getChannel.get(fromServerId, orig.channel_id);
+    const dstSrv = stmts.getServer.get(toServerId);
+
+    // Clone attachment file on disk if present so deleting original message does not break forwarded copy
+    let clonedAttId = null;
+    if (orig.att_id && orig.att_disk_path && fs.existsSync(orig.att_disk_path)) {
+      try {
+        clonedAttId = crypto.randomBytes(8).toString('hex');
+        const newDiskPath = path.join(uploadsDir, `${clonedAttId}.bin`);
+        fs.copyFileSync(orig.att_disk_path, newDiskPath);
+        const newUrl = `/api/files/${clonedAttId}/${encodeURIComponent(orig.att_name || 'dosya')}`;
+        saveAttachmentRecord({
+          id: clonedAttId,
+          serverId: toServerId,
+          uploaderId: userId,
+          name: orig.att_name || 'dosya',
+          mime: orig.att_mime || 'application/octet-stream',
+          size: orig.att_size || 0,
+          isImage: Boolean(orig.att_is_image),
+          url: newUrl,
+          diskPath: newDiskPath,
+        });
+      } catch {
+        clonedAttId = null;
+      }
+    }
+
+    const cleanNote = String(note || '').trim().slice(0, 500);
+    const fwdMeta = {
+      authorName: orig.author_name || 'Üye',
+      serverName: srcSrv ? srcSrv.name : 'Sunucu',
+      channelName: srcCh ? srcCh.name : orig.channel_id,
+      originalTs: orig.created_at,
+      note: cleanNote,
+    };
+
+    const created = createMessage({
+      serverId: toServerId,
+      channelId: toChannelId,
+      userId,
+      authorName,
+      authorAvatar,
+      text: orig.text || '',
+      attachmentId: clonedAttId,
+      forwardedMeta: fwdMeta,
+      ts: Date.now(),
+    });
+    if (!created) return { ok: false, error: 'Mesaj iletilemedi.' };
+    return {
+      ok: true,
+      message: created,
+      targetServerId: toServerId,
+      targetServerName: dstSrv ? dstSrv.name : 'Sunucu',
+      targetChannelId: toChannelId,
+      targetChannelName: dstAuth.channel.name || toChannelId,
+    };
+  }
+
+  function createPollMessage({ serverId, channelId = DEFAULT_TEXT_CHANNEL, userId, authorName, authorAvatar, question, options, allowMultiple = false, durationHours = 24 }) {
+    const cleanQ = String(question || '').trim().slice(0, 300);
+    const cleanOpts = (Array.isArray(options) ? options : [])
+      .map((o) => String(o || '').trim().slice(0, 100))
+      .filter(Boolean)
+      .slice(0, 10);
+    if (!cleanQ) return { ok: false, error: 'Anket sorusu boş olamaz.' };
+    if (cleanOpts.length < 2) return { ok: false, error: 'En az 2 seçenek girmelisin.' };
+
+    const msgId = crypto.randomBytes(6).toString('hex');
+    const pollId = `p_${crypto.randomBytes(6).toString('hex')}`;
+    const now = Date.now();
+    const dur = Number(durationHours);
+    const expiresAt = Number.isFinite(dur) && dur > 0 ? now + Math.min(dur, 24 * 30) * 3600 * 1000 : null;
+
+    db.exec('BEGIN');
+    try {
+      stmts.insertMessage.run(msgId, serverId, channelId, userId, authorName, authorAvatar || '', '', now, null, null);
+      stmts.insertPoll.run(pollId, msgId, serverId, channelId, userId, cleanQ, JSON.stringify(cleanOpts), allowMultiple ? 1 : 0, expiresAt, now);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    const row = stmts.getMessageById.get(msgId);
+    const hydrated = row ? attachReactions([rowToMessage(row)])[0] : null;
+    return hydrated ? { ok: true, message: hydrated } : { ok: false, error: 'Anket oluşturulamadı.' };
+  }
+
+  function votePoll(serverId, pollId, userId, optionIndex) {
+    if (!serverId || !pollId || !userId) return { ok: false, error: 'Geçersiz oy.' };
+    const mem = stmts.getMembership.get(serverId, userId);
+    if (!mem) return { ok: false, error: 'Bu sunucuda yetkin yok.' };
+    const poll = stmts.getPollById.get(pollId);
+    if (!poll || poll.server_id !== serverId) return { ok: false, error: 'Anket bulunamadı.' };
+    if (poll.closed || (poll.expires_at && poll.expires_at <= Date.now())) {
+      return { ok: false, error: 'Bu anket sona ermiş.' };
+    }
+    let opts = [];
+    try { opts = JSON.parse(poll.options_json || '[]'); } catch {}
+    const idx = Number(optionIndex);
+    if (!Number.isInteger(idx) || idx < 0 || idx >= opts.length) {
+      return { ok: false, error: 'Geçersiz seçenek.' };
+    }
+
+    const already = stmts.hasPollVote.get(pollId, idx, userId);
+    db.exec('BEGIN');
+    try {
+      if (poll.allow_multiple) {
+        if (already) stmts.deletePollVote.run(pollId, idx, userId);
+        else stmts.insertPollVote.run(pollId, idx, userId, Date.now());
+      } else {
+        stmts.deleteUserPollVotes.run(pollId, userId);
+        if (!already) stmts.insertPollVote.run(pollId, idx, userId, Date.now());
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    const votes = stmts.getPollVotes.all(pollId);
+    return {
+      ok: true,
+      messageId: poll.message_id,
+      channelId: poll.channel_id,
+      poll: serializePollRow(poll, votes),
+    };
+  }
+
+  function closePoll(serverId, pollId, requesterId) {
+    const poll = stmts.getPollById.get(pollId);
+    if (!poll || poll.server_id !== serverId) return { ok: false, error: 'Anket bulunamadı.' };
+    const isCreator = poll.creator_id === requesterId;
+    const isAdmin = hasServerPerm(serverId, requesterId, PERM_MANAGE_SERVER).ok;
+    if (!isCreator && !isAdmin) return { ok: false, error: 'Anketi sadece oluşturan kişi veya sunucu sahibi bitirebilir.' };
+    stmts.closePoll.run(pollId, serverId);
+    const updated = stmts.getPollById.get(pollId);
+    const votes = stmts.getPollVotes.all(pollId);
+    return {
+      ok: true,
+      messageId: poll.message_id,
+      channelId: poll.channel_id,
+      poll: serializePollRow(updated, votes),
+    };
   }
 
   function deleteMessage(serverId, messageId, requesterId) {
@@ -1253,6 +1541,10 @@ function createDatabase(options = {}) {
     revokeInvite,
     redeemInvite,
     createMessage,
+    forwardMessage,
+    createPollMessage,
+    votePoll,
+    closePoll,
     deleteMessage,
     getRecentMessages,
     getOlderMessages,

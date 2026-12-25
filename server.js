@@ -1373,6 +1373,105 @@ function createSeseGelServer(options = {}) {
           return;
         }
         sendJson(ws, { type: 'saved-messages-updated', savedMessages: res.savedMessages, action: 'saved', messageId });
+      } else if (data.type === 'forward-message') {
+        if (!checkRateLimit(`fwd:${selfUser.id}`, 10, 10_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı mesaj iletiyorsun.' });
+          return;
+        }
+        const messageId = sanitizeId(data.messageId);
+        const toServerId = sanitizeId(data.toServerId);
+        const toChannelId = sanitizeId(data.toChannelId) || 'genel';
+        if (!messageId || !toServerId) return;
+        const res = store.forwardMessage({
+          fromServerId: currentServerId,
+          messageId,
+          toServerId,
+          toChannelId,
+          userId: selfUser.id,
+          authorName: selfUser.name,
+          authorAvatar: selfUser.avatar,
+          note: data.note || '',
+        });
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Mesaj iletilemedi.' });
+          return;
+        }
+        broadcastRoom(res.targetServerId, { type: 'chat', serverId: res.targetServerId, ...res.message }, null, true);
+        sendJson(ws, {
+          type: 'forward-ok',
+          serverId: res.targetServerId,
+          serverName: res.targetServerName,
+          channelId: res.targetChannelId,
+          channelName: res.targetChannelName,
+        });
+      } else if (data.type === 'create-poll') {
+        if (!checkRateLimit(`poll:${selfUser.id}`, 5, 30_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı anket oluşturuyorsun, biraz bekle.' });
+          return;
+        }
+        const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
+        const auth = store.canAccessChannel(currentServerId, selfUser.id, chId, PERM_SEND_MESSAGES);
+        if (!auth.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason }); return; }
+        const res = store.createPollMessage({
+          serverId: currentServerId,
+          channelId: chId,
+          userId: selfUser.id,
+          authorName: selfUser.name,
+          authorAvatar: selfUser.avatar,
+          question: data.question,
+          options: data.options,
+          allowMultiple: Boolean(data.allowMultiple),
+          durationHours: data.durationHours != null ? Number(data.durationHours) : 24,
+        });
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Anket oluşturulamadı.' });
+          return;
+        }
+        broadcastRoom(currentServerId, { type: 'chat', serverId: currentServerId, ...res.message }, null, true);
+      } else if (data.type === 'vote-poll') {
+        if (!checkRateLimit(`vote:${selfUser.id}`, 25, 5_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı oy değiştiriyorsun.' });
+          return;
+        }
+        const pollId = sanitizeId(data.pollId);
+        if (!pollId) return;
+        const res = store.votePoll(currentServerId, pollId, selfUser.id, Number(data.optionIndex));
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Oy verilemedi.' });
+          return;
+        }
+        broadcastRoom(
+          currentServerId,
+          {
+            type: 'poll-updated',
+            serverId: currentServerId,
+            channelId: res.channelId,
+            messageId: res.messageId,
+            poll: res.poll,
+          },
+          null,
+          true
+        );
+      } else if (data.type === 'close-poll') {
+        const pollId = sanitizeId(data.pollId);
+        if (!pollId) return;
+        const res = store.closePoll(currentServerId, pollId, selfUser.id);
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Anket bitirilemedi.' });
+          return;
+        }
+        broadcastRoom(
+          currentServerId,
+          {
+            type: 'poll-updated',
+            serverId: currentServerId,
+            channelId: res.channelId,
+            messageId: res.messageId,
+            poll: res.poll,
+          },
+          null,
+          true
+        );
       } else if (data.type === 'delete-message') {
         if (!checkRateLimit(`delmsg:${selfUser.id}`, 15, 5_000)) {
           sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı silme işlemi yapıyorsun.' });

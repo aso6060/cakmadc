@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=22';
-import { WebRTCMesh } from './webrtc.js?v=22';
-import { MusicPlayer } from './music-player.js?v=22';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=23';
+import { WebRTCMesh } from './webrtc.js?v=23';
+import { MusicPlayer } from './music-player.js?v=23';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -430,6 +430,7 @@ const state = {
   groupCtxTarget: null,
   streamCtxTargetPeer: null,
   msgCtxTarget: null,
+  forwardTargetMsg: null,
   pinnedMessages: [],
   savedMessages: [],
   replyingTo: null,
@@ -454,8 +455,15 @@ const els = {
   sCtxResetBtn: $('sctx-reset-btn'), sCtxBoostBtn: $('sctx-boost-btn'),
   sCtxFsBtn: $('sctx-fullscreen-btn'), sCtxLeaveBtn: $('sctx-leave-btn'),
   mCtxMenu: $('msg-ctx-menu'), mCtxQuickReacts: $('msg-ctx-quick-reacts'), mCtxReactMore: $('m-ctx-react-more'),
-  mCtxReply: $('m-ctx-reply'), mCtxPin: $('m-ctx-pin'), mCtxSave: $('m-ctx-save'),
-  mCtxCopy: $('m-ctx-copy'), mCtxDelete: $('m-ctx-delete'),
+  mCtxReply: $('m-ctx-reply'), mCtxForward: $('m-ctx-forward'), mCtxPin: $('m-ctx-pin'), mCtxPinLabel: $('m-ctx-pin-label'),
+  mCtxSave: $('m-ctx-save'), mCtxSaveLabel: $('m-ctx-save-label'),
+  mCtxCopy: $('m-ctx-copy'), mCtxDelSep: $('m-ctx-del-sep'), mCtxDelete: $('m-ctx-delete'),
+  chatPlusMenu: $('chat-plus-menu'), chatPlusUpload: $('chat-plus-upload'), chatPlusPoll: $('chat-plus-poll'),
+  forwardModal: $('forward-modal'), closeForwardModal: $('close-forward-modal'), forwardPreview: $('forward-preview'),
+  forwardNoteIn: $('forward-note-input'), forwardSearchIn: $('forward-search-input'), forwardTargetsList: $('forward-targets-list'),
+  pollModal: $('poll-modal'), closePollModal: $('close-poll-modal'), pollCreateForm: $('poll-create-form'),
+  pollQuestionIn: $('poll-question-input'), pollOptionsList: $('poll-options-list'), btnAddPollOption: $('btn-add-poll-option'),
+  pollMultiCheck: $('poll-multi-check'), pollDurationSelect: $('poll-duration-select'), cancelPollBtn: $('cancel-poll-btn'),
   btnOpenSaved: $('btn-open-saved-messages'), savedCountBadge: $('saved-count-badge'),
   savedModal: $('saved-messages-modal'), closeSavedModal: $('close-saved-modal'), savedList: $('saved-messages-list'),
   btnOpenPins: $('btn-open-pins'), pinsCountBadge: $('pins-count-badge'),
@@ -1033,14 +1041,16 @@ function openMessageContextMenu(e, msg, highlightEl = null) {
     highlightEl.classList.add('ctx-target-active');
   }
 
-  els.mCtxPin.textContent = msg.pinned ? '📌 Sabitlemeyi Kaldır' : '📌 Mesajı Sabitle';
-  els.mCtxSave.textContent = isMessageSaved(msg.id) ? '🔖 Kaydedilenlerden Çıkar' : '🔖 Mesajı Kaydet';
-  els.mCtxDelete.classList.toggle('hidden', !canDeleteMessage(msg));
+  const canDel = canDeleteMessage(msg);
+  els.mCtxPinLabel.textContent = msg.pinned ? 'Sabitlemeyi Kaldır' : 'Mesajı Sabitle';
+  els.mCtxSaveLabel.textContent = isMessageSaved(msg.id) ? 'Kaydedilenlerden Çıkar' : 'Mesajı Kaydet';
+  els.mCtxDelSep.classList.toggle('hidden', !canDel);
+  els.mCtxDelete.classList.toggle('hidden', !canDel);
 
   els.mCtxMenu.classList.remove('hidden');
   replayCtxAnimation(els.mCtxMenu);
   const menuW = 232;
-  const menuH = canDeleteMessage(msg) ? 268 : 228;
+  const menuH = canDel ? 310 : 265;
   const anchorRect = e.currentTarget?.getBoundingClientRect ? e.currentTarget.getBoundingClientRect() : null;
   const rawX = e.clientX || (anchorRect ? anchorRect.left - menuW + 26 : 200);
   const rawY = e.clientY || (anchorRect ? anchorRect.bottom + 4 : 200);
@@ -1276,11 +1286,263 @@ function refreshChatAvatars() {
     if (!uid) continue;
     const member = state.members.get(uid) || state.registeredMembers.get(uid);
     if (!member || !member.avatar) continue;
-    const av = row.querySelector(':scope > .avatar-circle');
+    const av = row.querySelector('.chat-msg-main > .avatar-circle');
     if (av && !av.querySelector('img')) {
       renderAvatar(av, member.name, member.avatar);
     }
   }
+}
+
+function toggleChatPlusMenu(forceState = null) {
+  const isHidden = els.chatPlusMenu.classList.contains('hidden');
+  const nextOpen = forceState !== null ? Boolean(forceState) : isHidden;
+  els.chatPlusMenu.classList.toggle('hidden', !nextOpen);
+  els.chatFileBtn.classList.toggle('active', nextOpen);
+  if (nextOpen) {
+    closeAllContextMenus();
+    closeEmojiPicker();
+    els.pinnedPopover.classList.add('hidden');
+  }
+}
+
+function closeChatPlusMenu() {
+  if (!els.chatPlusMenu.classList.contains('hidden')) {
+    els.chatPlusMenu.classList.add('hidden');
+    els.chatFileBtn.classList.remove('active');
+  }
+}
+
+function openForwardModal(msg) {
+  if (!msg || !msg.id) return;
+  state.forwardTargetMsg = msg;
+  const summary = (msg.text || '').trim().slice(0, 220) || (msg.attachment ? `Dosya eki: ${msg.attachment.name || 'Dosya'}` : (msg.poll ? `Anket: ${msg.poll.question}` : ''));
+  els.forwardPreview.innerHTML = `<strong>${escapeHtml(msg.name || 'Üye')}</strong><div>${escapeHtml(summary)}</div>`;
+  els.forwardNoteIn.value = '';
+  els.forwardSearchIn.value = '';
+  renderForwardTargets();
+  els.forwardModal.classList.remove('hidden');
+  els.forwardSearchIn.focus();
+}
+
+function closeForwardModal() {
+  state.forwardTargetMsg = null;
+  els.forwardModal.classList.add('hidden');
+}
+
+function renderForwardTargets() {
+  const msg = state.forwardTargetMsg;
+  if (!msg) return;
+  const q = (els.forwardSearchIn.value || '').trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+  let totalMatches = 0;
+
+  for (const srv of state.servers || []) {
+    const chs = Array.isArray(srv.textChannels) && srv.textChannels.length > 0
+      ? srv.textChannels
+      : (srv.id === state.groupId && state.textChannels.length > 0 ? state.textChannels : [{ id: 'genel', name: 'genel' }]);
+
+    const matchedChs = chs.filter((c) => {
+      if (!q) return true;
+      return (srv.name || '').toLowerCase().includes(q) || (c.name || '').toLowerCase().includes(q);
+    });
+    if (matchedChs.length === 0) continue;
+
+    const grp = document.createElement('div');
+    grp.className = 'forward-srv-group';
+    const title = document.createElement('div');
+    title.className = 'forward-srv-title';
+    title.textContent = srv.name || 'Sunucu';
+    grp.appendChild(title);
+
+    for (const ch of matchedChs) {
+      totalMatches++;
+      const row = document.createElement('div');
+      row.className = 'forward-ch-row';
+      const lbl = document.createElement('span');
+      lbl.className = 'forward-ch-name';
+      lbl.textContent = `# ${ch.name}`;
+      const sendBtn = document.createElement('button');
+      sendBtn.type = 'button';
+      sendBtn.className = 'btn btn-primary btn-xs';
+      sendBtn.textContent = 'İlet';
+      sendBtn.addEventListener('click', () => {
+        wsSend({
+          type: 'forward-message',
+          messageId: msg.id,
+          toServerId: srv.id,
+          toChannelId: ch.id,
+          note: els.forwardNoteIn.value.trim(),
+        });
+        sendBtn.disabled = true;
+        sendBtn.textContent = 'İletildi';
+      });
+      row.append(lbl, sendBtn);
+      grp.appendChild(row);
+    }
+    frag.appendChild(grp);
+  }
+
+  if (totalMatches === 0) {
+    els.forwardTargetsList.innerHTML = '<div class="saved-empty">Eşleşen sunucu veya yazı kanalı bulunamadı.</div>';
+  } else {
+    els.forwardTargetsList.replaceChildren(frag);
+  }
+}
+
+let pollDraftOptions = ['', ''];
+
+function renderPollOptionInputs() {
+  const frag = document.createDocumentFragment();
+  pollDraftOptions.forEach((val, idx) => {
+    const row = document.createElement('div');
+    row.className = 'poll-opt-input-row';
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.maxLength = 100;
+    inp.placeholder = `Seçenek ${idx + 1}`;
+    inp.value = val;
+    inp.autocomplete = 'off';
+    inp.addEventListener('input', () => { pollDraftOptions[idx] = inp.value; });
+    row.appendChild(inp);
+
+    if (pollDraftOptions.length > 2) {
+      const rm = document.createElement('button');
+      rm.type = 'button';
+      rm.className = 'icon-btn-tiny danger';
+      rm.title = 'Seçeneği kaldır';
+      rm.textContent = '×';
+      rm.addEventListener('click', () => {
+        pollDraftOptions.splice(idx, 1);
+        renderPollOptionInputs();
+      });
+      row.appendChild(rm);
+    }
+    frag.appendChild(row);
+  });
+  els.pollOptionsList.replaceChildren(frag);
+  els.btnAddPollOption.classList.toggle('hidden', pollDraftOptions.length >= 10);
+}
+
+function openPollModal() {
+  closeChatPlusMenu();
+  closeAllContextMenus();
+  closeEmojiPicker();
+  els.pollQuestionIn.value = '';
+  els.pollMultiCheck.checked = false;
+  els.pollDurationSelect.value = '24';
+  pollDraftOptions = ['', ''];
+  renderPollOptionInputs();
+  els.pollModal.classList.remove('hidden');
+  els.pollQuestionIn.focus();
+}
+
+function closePollModal() {
+  els.pollModal.classList.add('hidden');
+}
+
+function formatPollRemaining(expiresAt, closed) {
+  if (closed) return 'Anket sona erdi';
+  if (!expiresAt) return 'Süresiz';
+  const diffMs = expiresAt - Date.now();
+  if (diffMs <= 0) return 'Anket sona erdi';
+  const mins = Math.ceil(diffMs / 60000);
+  if (mins < 60) return `${mins} dk kaldı`;
+  const hrs = Math.ceil(mins / 60);
+  if (hrs < 48) return `${hrs} saat kaldı`;
+  const days = Math.ceil(hrs / 24);
+  return `${days} gün kaldı`;
+}
+
+function renderMessagePoll(row, msg) {
+  const body = row.querySelector('.chat-msg-body');
+  if (!body || !msg?.poll) return;
+  const poll = msg.poll;
+  let card = body.querySelector('.chat-poll-card');
+  if (!card) {
+    card = document.createElement('div');
+    card.className = 'chat-poll-card';
+    const reactWrap = body.querySelector('.chat-reactions');
+    if (reactWrap) body.insertBefore(card, reactWrap);
+    else body.appendChild(card);
+  }
+
+  const isClosed = Boolean(poll.closed || (poll.expiresAt && poll.expiresAt <= Date.now()));
+  const totalVotes = Number(poll.totalVotes) || 0;
+  const maxVotes = Math.max(0, ...poll.options.map((o) => Number(o.votes) || 0));
+
+  card.innerHTML = '';
+  const head = document.createElement('div');
+  head.className = 'chat-poll-head';
+  const qEl = document.createElement('div');
+  qEl.className = 'chat-poll-question';
+  qEl.textContent = poll.question;
+  const sub = document.createElement('div');
+  sub.className = 'chat-poll-sub';
+  sub.textContent = `${poll.allowMultiple ? 'Çoklu seçim' : 'Tek seçim'} • ${formatPollRemaining(poll.expiresAt, isClosed)}`;
+  head.append(qEl, sub);
+  card.appendChild(head);
+
+  const optsWrap = document.createElement('div');
+  optsWrap.className = 'chat-poll-options';
+  for (const opt of poll.options || []) {
+    const voters = Array.isArray(opt.voters) ? opt.voters : [];
+    const voted = voters.includes(state.selfId);
+    const votes = Number(opt.votes) || 0;
+    const pct = totalVotes > 0 ? Math.round((votes / totalVotes) * 100) : 0;
+    const isWinner = isClosed && maxVotes > 0 && votes === maxVotes;
+
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `chat-poll-opt${poll.allowMultiple ? ' multi' : ''}${voted ? ' voted' : ''}${isWinner ? ' winner' : ''}`;
+    btn.disabled = isClosed;
+
+    const fill = document.createElement('span');
+    fill.className = 'chat-poll-fill';
+    fill.style.width = `${pct}%`;
+
+    const left = document.createElement('span');
+    left.className = 'chat-poll-opt-left';
+    const chk = document.createElement('span');
+    chk.className = 'chat-poll-check';
+    chk.textContent = voted ? '✓' : '';
+    const txt = document.createElement('span');
+    txt.className = 'chat-poll-opt-text';
+    txt.textContent = opt.text;
+    left.append(chk, txt);
+
+    const stats = document.createElement('span');
+    stats.className = 'chat-poll-opt-stats';
+    stats.textContent = totalVotes > 0 ? `${votes} oy (${pct}%)` : '0 oy';
+
+    btn.append(fill, left, stats);
+    if (!isClosed) {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        wsSend({ type: 'vote-poll', pollId: poll.id, optionIndex: opt.index });
+      });
+    }
+    optsWrap.appendChild(btn);
+  }
+  card.appendChild(optsWrap);
+
+  const foot = document.createElement('div');
+  foot.className = 'chat-poll-footer';
+  const countSpan = document.createElement('span');
+  countSpan.textContent = `${totalVotes} oy (${poll.totalVoters || 0} kişi)`;
+  foot.appendChild(countSpan);
+
+  if (!isClosed && (poll.creatorId === state.selfId || state.isOwner)) {
+    const endBtn = document.createElement('button');
+    endBtn.type = 'button';
+    endBtn.className = 'text-link';
+    endBtn.textContent = 'Anketi Bitir';
+    endBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      wsSend({ type: 'close-poll', pollId: poll.id });
+    });
+    foot.appendChild(endBtn);
+  }
+  card.appendChild(foot);
 }
 
 function getStreamAudioPref(peer) {
@@ -3501,7 +3763,11 @@ function openWs() {
     } else if (msg.type === 'channels-updated') {
       if (msg.serverId && msg.serverId !== state.groupId) return;
       state.channels = msg.channels || [];
-      if (Array.isArray(msg.textChannels)) state.textChannels = msg.textChannels;
+      if (Array.isArray(msg.textChannels)) {
+        state.textChannels = msg.textChannels;
+        const curSrv = state.servers.find((s) => s.id === state.groupId);
+        if (curSrv) curSrv.textChannels = msg.textChannels.map((c) => ({ id: c.id, name: c.name }));
+      }
       if (msg.deletedId && msg.deletedId === state.activeTextChannelId && state.textChannels.length > 0) {
         wsSend({ type: 'open-text-channel', channelId: state.textChannels[0].id });
       }
@@ -3567,7 +3833,7 @@ function openWs() {
           if (msg.pinned && head && !existingBadge) {
             const pb = document.createElement('span');
             pb.className = 'chat-pin-badge';
-            pb.textContent = '📌 Sabitlendi';
+            pb.textContent = 'Sabitlendi';
             head.appendChild(pb);
           } else if (!msg.pinned && existingBadge) {
             existingBadge.remove();
@@ -3583,6 +3849,19 @@ function openWs() {
       schedulePcBackupSave(true);
       if (msg.action === 'saved') showToast('Mesaj kaydedilenlere eklendi', 'success');
       else if (msg.action === 'unsaved') showToast('Mesaj kaydedilenlerden çıkarıldı');
+    } else if (msg.type === 'forward-ok') {
+      showToast(`${msg.serverName || 'Sunucu'} / #${msg.channelName || 'genel'} kanalına iletildi`, 'success');
+    } else if (msg.type === 'poll-updated') {
+      if (msg.serverId !== state.groupId || msg.channelId !== state.activeTextChannelId) return;
+      const targetMsg = state.chatMessages.find((m) => m.id === msg.messageId);
+      if (targetMsg) targetMsg.poll = msg.poll;
+      const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
+      for (const row of rows) {
+        if (row.dataset.msgId === msg.messageId) {
+          renderMessagePoll(row, targetMsg || { id: msg.messageId, poll: msg.poll });
+          break;
+        }
+      }
     }
   };
 
@@ -4472,6 +4751,43 @@ function buildChatRow(msg, isLive = false) {
   if (msg.from) row.dataset.fromId = msg.from;
   row.dataset.dayKey = getDayKey(msg.ts);
 
+  // Discord-style Reply Header (curved spine + mini avatar + author + snippet)
+  if (msg.replyTo) {
+    const rHead = document.createElement('div');
+    rHead.className = `chat-reply-header${msg.replyTo.deleted ? ' deleted' : ''}`;
+    const spine = document.createElement('span');
+    spine.className = 'chat-reply-spine';
+    rHead.appendChild(spine);
+
+    if (!msg.replyTo.deleted) {
+      const miniAv = document.createElement('div');
+      miniAv.className = 'avatar-circle chat-reply-mini-av';
+      const replyMember = msg.replyTo.from ? (state.members.get(msg.replyTo.from) || state.registeredMembers.get(msg.replyTo.from)) : null;
+      renderAvatar(miniAv, msg.replyTo.name || 'Üye', replyMember?.avatar || msg.replyTo.avatar || '');
+      rHead.appendChild(miniAv);
+    }
+
+    const rAuthor = document.createElement('span');
+    rAuthor.className = 'chat-reply-author';
+    rAuthor.textContent = msg.replyTo.name || 'Üye';
+    const rText = document.createElement('span');
+    rText.className = 'chat-reply-text';
+    rText.textContent = msg.replyTo.text || (msg.replyTo.attachmentName ? `Ek: ${msg.replyTo.attachmentName}` : '');
+    rHead.append(rAuthor, rText);
+
+    if (!msg.replyTo.deleted && msg.replyTo.id) {
+      rHead.title = 'Yanıtlanan mesaja git';
+      rHead.addEventListener('click', (e) => {
+        e.stopPropagation();
+        jumpToMessage(state.groupId, state.activeTextChannelId, msg.replyTo.id);
+      });
+    }
+    row.appendChild(rHead);
+  }
+
+  const mainRow = document.createElement('div');
+  mainRow.className = 'chat-msg-main';
+
   const av = document.createElement('div');
   av.className = 'avatar-circle avatar-sm';
   // Check BOTH online members AND offline registeredMembers so offline user's avatar never disappears!
@@ -4481,75 +4797,95 @@ function buildChatRow(msg, isLive = false) {
   const body = document.createElement('div');
   body.className = 'chat-msg-body';
 
-  if (msg.replyTo) {
-    const quote = document.createElement('div');
-    quote.className = `chat-reply-quote${msg.replyTo.deleted ? ' deleted' : ''}`;
-    const snippet = msg.replyTo.text || (msg.replyTo.attachmentName ? `📎 ${msg.replyTo.attachmentName}` : '');
-    quote.innerHTML = `<span>↩</span><span class="chat-reply-quote-author">${escapeHtml(msg.replyTo.name || 'Üye')}</span><span class="chat-reply-quote-text">${escapeHtml(snippet)}</span>`;
-    if (!msg.replyTo.deleted && msg.replyTo.id) {
-      quote.title = 'Yanıtlanan mesaja git';
-      quote.addEventListener('click', (e) => {
-        e.stopPropagation();
-        jumpToMessage(state.groupId, state.activeTextChannelId, msg.replyTo.id);
-      });
-    }
-    body.appendChild(quote);
-  }
-
   const { label: timeLabel, full: timeFull } = formatMessageTimestamp(msg.ts);
   const head = document.createElement('div');
   head.className = 'chat-msg-head';
-  head.innerHTML = `<span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span>${msg.pinned ? '<span class="chat-pin-badge">📌 Sabitlendi</span>' : ''}`;
+  head.innerHTML = `<span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span>${msg.pinned ? '<span class="chat-pin-badge">Sabitlendi</span>' : ''}`;
   body.appendChild(head);
 
-  if (msg.text) {
-    const textEl = document.createElement('div');
-    textEl.className = 'chat-msg-text';
-    textEl.innerHTML = linkify(msg.text);
-    body.appendChild(textEl);
-  }
-
-  if (msg.attachment && msg.attachment.url) {
+  const appendAttachmentTo = (targetEl) => {
+    if (!msg.attachment || !msg.attachment.url) return;
     const att = msg.attachment;
     const fullUrl = resolveAttachmentUrl(att.url);
-    if (fullUrl) {
-      const dlUrl = `${fullUrl}${fullUrl.includes('?') ? '&' : '?'}dl=1`;
-      if (att.isImage) {
-        const img = document.createElement('img');
-        img.className = 'chat-attach-img';
-        img.src = fullUrl;
-        img.alt = att.name || 'Resim';
-        img.loading = 'lazy';
-        img.decoding = 'async';
-        img.addEventListener('load', () => {
-          const nearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 360;
-          if (nearBottom) els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+    if (!fullUrl) return;
+    const dlUrl = `${fullUrl}${fullUrl.includes('?') ? '&' : '?'}dl=1`;
+    if (att.isImage) {
+      const img = document.createElement('img');
+      img.className = 'chat-attach-img';
+      img.src = fullUrl;
+      img.alt = att.name || 'Resim';
+      img.loading = 'lazy';
+      img.decoding = 'async';
+      img.addEventListener('load', () => {
+        const nearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 360;
+        if (nearBottom) els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+      });
+      img.addEventListener('click', () => openLightbox(fullUrl, att.name, dlUrl));
+      targetEl.appendChild(img);
+    } else {
+      const card = document.createElement('div');
+      card.className = 'chat-file-card';
+      card.innerHTML = `
+        <span class="chat-file-ext">${escapeHtml(fileExtLabel(att.name))}</span>
+        <div class="chat-file-meta">
+          <span class="chat-file-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
+          <span class="chat-file-size">${formatFileSize(att.size)}</span>
+        </div>
+        <a class="chat-file-dl" href="${escapeHtml(dlUrl)}" download="${escapeHtml(att.name)}">İndir</a>`;
+      const dlLink = card.querySelector('.chat-file-dl');
+      if (dlLink) {
+        dlLink.addEventListener('click', (e) => {
+          e.preventDefault();
+          downloadAttachmentFile(dlUrl, att.name || 'dosya');
         });
-        img.addEventListener('click', () => openLightbox(fullUrl, att.name, dlUrl));
-        body.appendChild(img);
-      } else {
-        const card = document.createElement('div');
-        card.className = 'chat-file-card';
-        card.innerHTML = `
-          <span class="chat-file-ext">${escapeHtml(fileExtLabel(att.name))}</span>
-          <div class="chat-file-meta">
-            <span class="chat-file-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
-            <span class="chat-file-size">${formatFileSize(att.size)}</span>
-          </div>
-          <a class="chat-file-dl" href="${escapeHtml(dlUrl)}" download="${escapeHtml(att.name)}">İndir</a>`;
-        const dlLink = card.querySelector('.chat-file-dl');
-        if (dlLink) {
-          dlLink.addEventListener('click', (e) => {
-            e.preventDefault();
-            downloadAttachmentFile(dlUrl, att.name || 'dosya');
-          });
-        }
-        body.appendChild(card);
       }
+      targetEl.appendChild(card);
     }
+  };
+
+  if (msg.forwarded) {
+    if (msg.forwarded.note) {
+      const noteEl = document.createElement('div');
+      noteEl.className = 'chat-fwd-note';
+      noteEl.innerHTML = linkify(msg.forwarded.note);
+      body.appendChild(noteEl);
+    }
+    const fwdCard = document.createElement('div');
+    fwdCard.className = 'chat-fwd-card';
+    const fwdLbl = document.createElement('div');
+    fwdLbl.className = 'chat-fwd-label';
+    fwdLbl.innerHTML = `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 14 20 9 15 4"/><path d="M4 20v-7a4 4 0 0 1 4-4h12"/></svg><span>İletildi</span>`;
+    fwdCard.appendChild(fwdLbl);
+    if (msg.text) {
+      const textEl = document.createElement('div');
+      textEl.className = 'chat-msg-text';
+      textEl.innerHTML = linkify(msg.text);
+      fwdCard.appendChild(textEl);
+    }
+    appendAttachmentTo(fwdCard);
+    const fwdMeta = document.createElement('div');
+    fwdMeta.className = 'chat-fwd-meta';
+    const srcParts = [
+      msg.forwarded.authorName,
+      msg.forwarded.serverName ? `${msg.forwarded.serverName} / #${msg.forwarded.channelName || 'genel'}` : '',
+      msg.forwarded.originalTs ? formatFullDateTr(msg.forwarded.originalTs) : '',
+    ].filter(Boolean);
+    fwdMeta.textContent = srcParts.join(' • ');
+    fwdCard.appendChild(fwdMeta);
+    body.appendChild(fwdCard);
+  } else {
+    if (msg.text) {
+      const textEl = document.createElement('div');
+      textEl.className = 'chat-msg-text';
+      textEl.innerHTML = linkify(msg.text);
+      body.appendChild(textEl);
+    }
+    appendAttachmentTo(body);
   }
 
-  row.append(av, body);
+  mainRow.append(av, body);
+  row.appendChild(mainRow);
+  if (msg.poll) renderMessagePoll(row, msg);
   renderMessageReactions(row, msg);
 
   if (msg.id) {
@@ -4558,7 +4894,7 @@ function buildChatRow(msg, isLive = false) {
     const moreBtn = document.createElement('button');
     moreBtn.type = 'button';
     moreBtn.className = 'chat-msg-more-btn';
-    moreBtn.title = 'Mesaj seçenekleri (Tepki, Yanıtla, Sabitle, Kaydet, Kopyala...)';
+    moreBtn.title = 'Mesaj seçenekleri';
     moreBtn.setAttribute('aria-label', 'Mesaj seçenekleri');
     moreBtn.innerHTML = ICONS.moreDots;
     moreBtn.addEventListener('click', (e) => {
@@ -4571,7 +4907,7 @@ function buildChatRow(msg, isLive = false) {
     // Double-click left mouse button on message directly starts replying!
     row.addEventListener('dblclick', (e) => {
       if (e.button !== 0) return;
-      if (e.target.closest('a, button, img, .chat-react-pill, .chat-reply-quote, .chat-msg-actions')) return;
+      if (e.target.closest('a, button, img, .chat-react-pill, .chat-reply-header, .chat-msg-actions, .chat-poll-opt')) return;
       window.getSelection?.()?.removeAllRanges?.();
       startReplyingTo(msg);
     });
@@ -5352,7 +5688,15 @@ function bindEvents() {
     }
   });
 
-  els.chatFileBtn.addEventListener('click', () => els.chatFileIn.click());
+  els.chatFileBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleChatPlusMenu();
+  });
+  els.chatPlusUpload.addEventListener('click', () => {
+    closeChatPlusMenu();
+    els.chatFileIn.click();
+  });
+  els.chatPlusPoll.addEventListener('click', openPollModal);
   els.chatFileIn.addEventListener('change', (e) => {
     const f = e.target.files?.[0];
     e.target.value = '';
@@ -5532,6 +5876,42 @@ function bindEvents() {
     closeAllContextMenus();
     if (msg) startReplyingTo(msg);
   });
+  els.mCtxForward.addEventListener('click', () => {
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (msg) openForwardModal(msg);
+  });
+  els.closeForwardModal.addEventListener('click', closeForwardModal);
+  els.forwardModal.addEventListener('click', (e) => { if (e.target === els.forwardModal) closeForwardModal(); });
+  els.forwardSearchIn.addEventListener('input', renderForwardTargets);
+
+  els.closePollModal.addEventListener('click', closePollModal);
+  els.cancelPollBtn.addEventListener('click', closePollModal);
+  els.pollModal.addEventListener('click', (e) => { if (e.target === els.pollModal) closePollModal(); });
+  els.btnAddPollOption.addEventListener('click', () => {
+    if (pollDraftOptions.length < 10) {
+      pollDraftOptions.push('');
+      renderPollOptionInputs();
+      const inputs = els.pollOptionsList.querySelectorAll('input');
+      inputs[inputs.length - 1]?.focus();
+    }
+  });
+  els.pollCreateForm.addEventListener('submit', (e) => {
+    e.preventDefault();
+    const question = els.pollQuestionIn.value.trim();
+    const options = pollDraftOptions.map((s) => s.trim()).filter(Boolean);
+    if (!question) { showToast('Anket sorusu yazmalısın', 'error'); return; }
+    if (options.length < 2) { showToast('En az 2 seçenek girmelisin', 'error'); return; }
+    wsSend({
+      type: 'create-poll',
+      channelId: state.activeTextChannelId || 'genel',
+      question,
+      options,
+      allowMultiple: els.pollMultiCheck.checked,
+      durationHours: Number(els.pollDurationSelect.value),
+    });
+    closePollModal();
+  });
   els.mCtxPin.addEventListener('click', () => {
     const msg = state.msgCtxTarget;
     closeAllContextMenus();
@@ -5629,6 +6009,9 @@ function bindEvents() {
     if (!e.target.closest('#pinned-popover') && !e.target.closest('#btn-open-pins')) {
       els.pinnedPopover.classList.add('hidden');
     }
+    if (!e.target.closest('#chat-plus-menu') && !e.target.closest('#chat-file-btn')) {
+      closeChatPlusMenu();
+    }
   });
 
   window.addEventListener('keydown', (e) => {
@@ -5671,8 +6054,11 @@ function bindEvents() {
       return;
     }
     if (e.key === 'Escape') {
+      if (!els.chatPlusMenu.classList.contains('hidden')) { closeChatPlusMenu(); return; }
       if (!els.emojiPicker.classList.contains('hidden')) { closeEmojiPicker(); els.chatIn.focus(); return; }
       if (!els.pinnedPopover.classList.contains('hidden')) { els.pinnedPopover.classList.add('hidden'); return; }
+      if (!els.forwardModal.classList.contains('hidden')) { closeForwardModal(); return; }
+      if (!els.pollModal.classList.contains('hidden')) { closePollModal(); return; }
       if (!els.savedModal.classList.contains('hidden')) { closeSavedMessagesModal(); return; }
       if (!els.musicSearchPanel.classList.contains('hidden')) { els.musicSearchPanel.classList.add('hidden'); return; }
       if (!els.confirmModal.classList.contains('hidden')) { closeConfirmModal(false); return; }
