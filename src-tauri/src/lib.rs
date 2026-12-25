@@ -1478,10 +1478,39 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
         return Err(format!("Yeni sürüm yerleştirilemedi: {e}"));
     }
 
-    let mut restart = std::process::Command::new(&exe_path);
-    restart.arg("--after-update");
-    if let Err(e) = restart.spawn() {
-        return Err(format!("Güncelleme kuruldu ancak yeniden başlatılamadı: {e}"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+        let old_pid = std::process::id();
+        let script = r#"
+$pidOld = [int]$env:CAKMADC_OLD_PID
+$exe = $env:CAKMADC_NEW_EXE
+$oldFile = $env:CAKMADC_OLD_EXE
+try { Wait-Process -Id $pidOld -Timeout 15 -ErrorAction SilentlyContinue } catch {}
+Start-Sleep -Milliseconds 700
+try { if (Test-Path -LiteralPath $oldFile) { Remove-Item -LiteralPath $oldFile -Force -ErrorAction SilentlyContinue } } catch {}
+Start-Process -FilePath $exe -ArgumentList '--after-update'
+"#;
+        let mut helper = std::process::Command::new("powershell.exe");
+        helper
+            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+            .env("CAKMADC_OLD_PID", old_pid.to_string())
+            .env("CAKMADC_NEW_EXE", &exe_path)
+            .env("CAKMADC_OLD_EXE", &old_path)
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
+        if let Err(e) = helper.spawn() {
+            return Err(format!("Güncelleme kuruldu ancak yeniden başlatılamadı: {e}"));
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut restart = std::process::Command::new(&exe_path);
+        restart.arg("--after-update");
+        if let Err(e) = restart.spawn() {
+            return Err(format!("Güncelleme kuruldu ancak yeniden başlatılamadı: {e}"));
+        }
     }
 
     app.exit(0);
