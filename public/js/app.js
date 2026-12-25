@@ -20,6 +20,7 @@ const STORAGE_PROFILE = 'sesegel_profile_v1';
 const STORAGE_SETTINGS = 'sesegel_audio_v1';
 const STORAGE_PEER_VOLS = 'sesegel_peer_vols_v1';
 const STORAGE_STREAM_VOLS = 'cakmadc_stream_vols_v1';
+const STORAGE_RECENT_EMOJIS = 'cakmadc_recent_emojis_v1';
 const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
 const STORAGE_PC_BACKUP = 'cakmadc_pc_backup_v1';
 
@@ -409,6 +410,8 @@ const els = {
   chatDropWrap: $('chat-drop-wrap'), chatDropOverlay: $('chat-drop-overlay'),
   chatMsgs: $('chat-messages'), chatForm: $('chat-form'), chatIn: $('chat-input'),
   chatFileBtn: $('chat-file-btn'), chatFileIn: $('chat-file-input'),
+  chatEmojiBtn: $('chat-emoji-btn'), emojiPicker: $('emoji-picker'),
+  emojiSearchIn: $('emoji-search-input'), emojiCatBar: $('emoji-cat-bar'), emojiGridWrap: $('emoji-grid-wrap'),
   lightbox: $('image-lightbox'), lightboxImg: $('lightbox-img'), lightboxName: $('lightbox-name'),
   lightboxDl: $('lightbox-dl'), lightboxClose: $('lightbox-close'),
   cropModal: $('crop-modal'), cropCanvas: $('crop-canvas'), cropZoomSlider: $('crop-zoom-slider'),
@@ -3201,6 +3204,241 @@ function closeLightbox() {
   els.lightboxImg.src = '';
 }
 
+// ===================== EMOJI PICKER PANEL =====================
+const EMOJI_CATEGORIES = [
+  {
+    id: 'smileys',
+    icon: '😀',
+    label: 'Yüzler & Duygular',
+    items: [
+      ['😀', 'gülümse mutlu smile'], ['😃', 'gül mutlu grin'], ['😄', 'kahkaha gül laugh'], ['😁', 'sırıt grin'],
+      ['😆', 'kahkaha xd laugh'], ['😅', 'ter gül sweat'], ['🤣', 'yerlere yat kahkaha rofl'], ['😂', 'ağlayarak gül joy'],
+      ['🙂', 'hafif gülümse slight'], ['😉', 'göz kırp wink'], ['😊', 'utangaç mutlu blush'], ['😇', 'melek angel'],
+      ['🥰', 'aşık kalp love'], ['😍', 'hayran kalp heart eyes'], ['🤩', 'yıldız harika star'], ['😘', 'öpücük kiss'],
+      ['😋', 'lezzetli yum'], ['😛', 'dil çıkar tongue'], ['😜', 'çılgın göz kırp'], ['🤪', 'deli çılgın crazy'],
+      ['🤨', 'şüpheli kaş'], ['🧐', 'incele monokl'], ['🤓', 'inek gözlük nerd'], ['😎', 'havalı cool güneş'],
+      ['🥳', 'parti kutlama party'], ['😏', 'sinsi smirk'], ['😒', 'bıkkın unamused'], ['😞', 'üzgün sad'],
+      ['😔', 'dalgın üzgün pensive'], ['😟', 'endişeli worried'], ['😕', 'kafası karışık confused'], ['🙁', 'somurtkan'],
+      ['😣', 'zorlanma'], ['😖', 'sıkıntı'], ['😫', 'yorgun tired'], ['😩', 'bıktım weary'],
+      ['🥺', 'yalvaran lütfen please'], ['😢', 'ağlama gözyaşı cry'], ['😭', 'hüngür ağla sob'], ['😤', 'öfke buhar'],
+      ['😠', 'kızgın sinir angry'], ['😡', 'çok sinirli rage'], ['🤬', 'küfür sinir'], ['🤯', 'beyin patladı mind blown'],
+      ['😳', 'şaşkın utanma flushed'], ['🥵', 'sıcak ter'], ['🥶', 'soğuk donma'], ['😱', 'korku çığlık scream'],
+      ['😨', 'korkmuş'], ['😰', 'kaygı'], ['🤔', 'düşün hmm think'], ['🤫', 'sessiz şşş shh'],
+      ['🤭', 'kıkırda'], ['🫡', 'selam asker salute'], ['😐', 'ifadesiz'], ['😑', 'bıkkın düz'],
+      ['😶', 'sessiz ağızsız'], ['🙄', 'göz devir eye roll'], ['😬', 'gergin grimace'], ['😮', 'şaşkın oha'],
+      ['😴', 'uyku uykulu sleep'], ['🤤', 'salya'], ['🤮', 'iğrenç'], ['🤧', 'hapşırık hasta'],
+      ['🤒', 'ateş hasta'], ['🤕', 'yaralı'], ['🤡', 'palyaço clown'], ['👻', 'hayalet ghost'],
+      ['💀', 'kafatası öldüm skull dead'], ['☠️', 'tehlike kurukafa'], ['👽', 'uzaylı alien'], ['🤖', 'robot bot'],
+    ],
+  },
+  {
+    id: 'gestures',
+    icon: '👋',
+    label: 'El & Hareketler',
+    items: [
+      ['👋', 'merhaba selam el salla wave hi'], ['🤚', 'el dur'], ['🖐️', 'beş el'], ['✋', 'dur el'],
+      ['👌', 'tamam ok mükemmel'], ['🤌', 'şef harika'], ['✌️', 'zafer barış peace'], ['🤞', 'şans dile'],
+      ['🤟', 'seni seviyorum rock'], ['🤘', 'rock metal'], ['🤙', 'ara beni shaka'], ['👈', 'sol'],
+      ['👉', 'sağ'], ['👆', 'yukarı'], ['👇', 'aşağı'], ['👍', 'beğen evet onay thumbs up'],
+      ['👎', 'beğenme hayır thumbs down'], ['✊', 'yumruk'], ['👊', 'yumruk selam brofist'], ['👏', 'alkış tebrik clap'],
+      ['🙌', 'yaşasın eller yukarı'], ['🫶', 'el kalp love'], ['🤝', 'el sıkışma anlaşma gg'], ['🙏', 'teşekkür lütfen dua pray'],
+      ['💪', 'güçlü kas muscle'], ['🫡', 'emredersiniz selam'], ['👀', 'gözler bak look'], ['🧠', 'beyin zeka brain'],
+    ],
+  },
+  {
+    id: 'hearts',
+    icon: '❤️',
+    label: 'Kalpler & Semboller',
+    items: [
+      ['❤️', 'kırmızı kalp aşk love heart'], ['🧡', 'turuncu kalp'], ['💛', 'sarı kalp'], ['💚', 'yeşil kalp'],
+      ['💙', 'mavi kalp'], ['💜', 'mor kalp'], ['🖤', 'siyah kalp'], ['🤍', 'beyaz kalp'],
+      ['💔', 'kırık kalp'], ['❤️‍🔥', 'yanan kalp ateş'], ['💖', 'parlak kalp'], ['💯', 'yüz tam puan 100'],
+      ['🔥', 'ateş alev efsane fire lit'], ['✨', 'parıltı yıldız sparkle'], ['⭐', 'yıldız star'], ['🌟', 'parlak yıldız'],
+      ['⚡', 'şimşek hızlı lightning'], ['💥', 'patlama boom'], ['💫', 'yıldız'], ['💢', 'sinir'],
+      ['✅', 'tik onay ok check'], ['❌', 'çarpı hayır iptal x'], ['❓', 'soru işareti'], ['❗', 'ünlem dikkat'],
+      ['⚠️', 'uyarı dikkat'], ['🚫', 'yasak'], ['🔔', 'bildirim zil'], ['📌', 'sabitle pin'],
+      ['💬', 'mesaj sohbet'], ['💭', 'düşünce'], ['🎵', 'müzik nota'], ['🎶', 'müzik şarkı'],
+    ],
+  },
+  {
+    id: 'gaming',
+    icon: '🎮',
+    label: 'Oyun & Aktivite',
+    items: [
+      ['🎮', 'oyun kolu gaming game'], ['🕹️', 'joystick oyun'], ['🎧', 'kulaklık ses müzik'], ['🎤', 'mikrofon ses'],
+      ['🖥️', 'bilgisayar ekran pc'], ['⌨️', 'klavye'], ['🖱️', 'mouse fare'], ['📱', 'telefon'],
+      ['🏆', 'kupa şampiyon win gg'], ['🥇', 'birinci altın madalya'], ['🥈', 'ikinci gümüş'], ['🥉', 'üçüncü bronz'],
+      ['🎯', 'hedef isabet aim'], ['🎲', 'zar şans'], ['♟️', 'satranç'], ['🃏', 'kart joker'],
+      ['⚽', 'futbol top'], ['🏀', 'basketbol'], ['🏈', 'amerikan futbolu'], ['🎾', 'tenis'],
+      ['🎉', 'parti konfeti kutlama'], ['🎊', 'kutlama'], ['🎁', 'hediye'], ['👑', 'kral taç king'],
+      ['🚀', 'roket uçuş rocket'], ['⚔️', 'kılıç savaş'], ['🛡️', 'kalkan savunma'], ['💣', 'bomba'],
+      ['🎬', 'film yayın sinema'], ['📺', 'tv yayın'], ['🔊', 'ses açık'], ['🔇', 'sessiz sustur'],
+    ],
+  },
+  {
+    id: 'food',
+    icon: '🍕',
+    label: 'Yiyecek & İçecek',
+    items: [
+      ['☕', 'kahve çay sıcak coffee'], ['🍵', 'çay yeşil çay tea'], ['🧋', 'boba içecek'], ['🥤', 'kola içecek'],
+      ['🍺', 'bira içki'], ['🍻', 'şerefe kutlama'], ['🥂', 'şerefe kadeh'], ['🍷', 'şarap'],
+      ['🍕', 'pizza'], ['🍔', 'hamburger burger'], ['🍟', 'patates kızartması'], ['🌭', 'sosisli'],
+      ['🌮', 'taco'], ['🌯', 'dürüm kebap'], ['🥙', 'döner pide'], ['🍗', 'tavuk'],
+      ['🥩', 'et biftek'], ['🍜', 'noodle makarna çorba'], ['🍣', 'suşi'], ['🍩', 'donut tatlı'],
+      ['🍪', 'kurabiye'], ['🎂', 'pasta doğum günü'], ['🍰', 'dilim pasta'], ['🍫', 'çikolata'],
+      ['🍿', 'patlamış mısır izle'], ['🍎', 'elma'], ['🍌', 'muz'], ['🍉', 'karpuz'],
+    ],
+  },
+  {
+    id: 'nature',
+    icon: '🐾',
+    label: 'Hayvanlar & Doğa',
+    items: [
+      ['🐶', 'köpek dog'], ['🐱', 'kedi cat'], ['🦊', 'tilki fox'], ['🐺', 'kurt wolf'],
+      ['🦁', 'aslan lion'], ['🐯', 'kaplan'], ['🐻', 'ayı bear'], ['🐼', 'panda'],
+      ['🐸', 'kurbağa pepe frog'], ['🐵', 'maymun'], ['🐔', 'tavuk'], ['🐧', 'penguen'],
+      ['🦅', 'kartal eagle'], ['🦉', 'baykuş gece'], ['🦆', 'ördek'], ['🐝', 'arı'],
+      ['🦋', 'kelebek'], ['🐍', 'yılan'], ['🦈', 'köpekbalığı'], ['🐙', 'ahtapot'],
+      ['🌹', 'gül çiçek'], ['🌸', 'çiçek'], ['🍀', 'şans yonca'], ['🌙', 'ay gece'],
+      ['☀️', 'güneş'], ['🌈', 'gökkuşağı'], ['❄️', 'kar soğuk'], ['🌊', 'dalga deniz'],
+    ],
+  },
+];
+
+let emojiPickerCategory = 'all';
+let recentEmojis = (() => {
+  try {
+    const raw = localStorage.getItem(STORAGE_RECENT_EMOJIS);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.slice(0, 16) : [];
+  } catch {
+    return [];
+  }
+})();
+
+function recordRecentEmoji(emoji) {
+  recentEmojis = [emoji, ...recentEmojis.filter((e) => e !== emoji)].slice(0, 16);
+  try { localStorage.setItem(STORAGE_RECENT_EMOJIS, JSON.stringify(recentEmojis)); } catch {}
+}
+
+function insertEmojiIntoChat(emoji) {
+  const input = els.chatIn;
+  if (!input) return;
+  const start = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
+  const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : input.value.length;
+  const nextVal = (input.value.slice(0, start) + emoji + input.value.slice(end)).slice(0, 600);
+  input.value = nextVal;
+  const nextPos = Math.min(nextVal.length, start + emoji.length);
+  input.focus();
+  try { input.setSelectionRange(nextPos, nextPos); } catch {}
+  recordRecentEmoji(emoji);
+  if (emojiPickerCategory === 'recent') renderEmojiGrid();
+}
+
+function renderEmojiCategoryBar() {
+  const frag = document.createDocumentFragment();
+  const cats = [
+    { id: 'all', icon: '🕒', title: 'Tümü & Son Kullanılanlar' },
+    ...EMOJI_CATEGORIES.map((c) => ({ id: c.id, icon: c.icon, title: c.label })),
+  ];
+  for (const c of cats) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `emoji-cat-btn${emojiPickerCategory === c.id ? ' active' : ''}`;
+    btn.textContent = c.icon;
+    btn.title = c.title;
+    btn.addEventListener('click', () => {
+      emojiPickerCategory = c.id;
+      els.emojiSearchIn.value = '';
+      renderEmojiCategoryBar();
+      renderEmojiGrid();
+    });
+    frag.appendChild(btn);
+  }
+  els.emojiCatBar.replaceChildren(frag);
+}
+
+function renderEmojiGrid() {
+  const q = (els.emojiSearchIn?.value || '').trim().toLowerCase();
+  const frag = document.createDocumentFragment();
+
+  const appendSection = (title, list) => {
+    if (!list || list.length === 0) return;
+    const h = document.createElement('div');
+    h.className = 'emoji-group-title';
+    h.textContent = title;
+    const grid = document.createElement('div');
+    grid.className = 'emoji-grid';
+    for (const entry of list) {
+      const ch = Array.isArray(entry) ? entry[0] : entry;
+      const kw = Array.isArray(entry) ? entry[1] : '';
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'emoji-item-btn';
+      b.textContent = ch;
+      if (kw) b.title = kw;
+      b.addEventListener('click', () => insertEmojiIntoChat(ch));
+      grid.appendChild(b);
+    }
+    frag.append(h, grid);
+  };
+
+  if (q) {
+    const matched = [];
+    const seen = new Set();
+    for (const cat of EMOJI_CATEGORIES) {
+      for (const [ch, kw] of cat.items) {
+        if (seen.has(ch)) continue;
+        if (ch.includes(q) || kw.toLowerCase().includes(q) || cat.label.toLowerCase().includes(q)) {
+          seen.add(ch);
+          matched.push([ch, kw]);
+        }
+      }
+    }
+    if (matched.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'emoji-empty';
+      empty.textContent = `"${q}" ile eşleşen emoji bulunamadı.`;
+      frag.appendChild(empty);
+    } else {
+      appendSection(`Arama Sonuçları (${matched.length})`, matched);
+    }
+  } else if (emojiPickerCategory === 'all') {
+    if (recentEmojis.length > 0) {
+      appendSection('Son Kullanılanlar', recentEmojis);
+    }
+    for (const cat of EMOJI_CATEGORIES) {
+      appendSection(cat.label, cat.items);
+    }
+  } else {
+    const cat = EMOJI_CATEGORIES.find((c) => c.id === emojiPickerCategory);
+    if (cat) appendSection(cat.label, cat.items);
+  }
+
+  els.emojiGridWrap.replaceChildren(frag);
+  els.emojiGridWrap.scrollTop = 0;
+}
+
+function toggleEmojiPicker(forceState = null) {
+  const isHidden = els.emojiPicker.classList.contains('hidden');
+  const nextOpen = forceState !== null ? Boolean(forceState) : isHidden;
+  els.emojiPicker.classList.toggle('hidden', !nextOpen);
+  els.chatEmojiBtn.classList.toggle('active', nextOpen);
+  if (nextOpen) {
+    closeAllContextMenus();
+    renderEmojiCategoryBar();
+    renderEmojiGrid();
+    els.emojiSearchIn.focus();
+  }
+}
+
+function closeEmojiPicker() {
+  if (!els.emojiPicker.classList.contains('hidden')) {
+    els.emojiPicker.classList.add('hidden');
+    els.chatEmojiBtn.classList.remove('active');
+  }
+}
+
 function resolveAttachmentUrl(url) {
   if (!url || typeof url !== 'string') return '';
   const trimmed = url.trim();
@@ -4253,6 +4491,7 @@ function bindEvents() {
 
   els.chatForm.addEventListener('submit', (e) => {
     e.preventDefault();
+    closeEmojiPicker();
     const t = els.chatIn.value.trim();
     if (!t) return;
     if (handleMusicSlashCommand(t)) {
@@ -4261,6 +4500,23 @@ function bindEvents() {
     }
     wsSend({ type: 'chat', channelId: state.activeTextChannelId || 'genel', text: t });
     els.chatIn.value = '';
+  });
+
+  els.chatEmojiBtn.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleEmojiPicker();
+  });
+  els.emojiSearchIn.addEventListener('input', renderEmojiGrid);
+  els.emojiSearchIn.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      const firstBtn = els.emojiGridWrap.querySelector('.emoji-item-btn');
+      if (firstBtn) firstBtn.click();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeEmojiPicker();
+      els.chatIn.focus();
+    }
   });
 
   // Music panel controls
@@ -4314,6 +4570,9 @@ function bindEvents() {
     if (!e.target.closest('#user-ctx-menu') && !e.target.closest('#group-ctx-menu') && !e.target.closest('#stream-ctx-menu')) {
       closeAllContextMenus();
     }
+    if (!e.target.closest('#emoji-picker') && !e.target.closest('#chat-emoji-btn')) {
+      closeEmojiPicker();
+    }
   });
 
   window.addEventListener('keydown', (e) => {
@@ -4356,6 +4615,7 @@ function bindEvents() {
       return;
     }
     if (e.key === 'Escape') {
+      if (!els.emojiPicker.classList.contains('hidden')) { closeEmojiPicker(); els.chatIn.focus(); return; }
       if (!els.musicSearchPanel.classList.contains('hidden')) { els.musicSearchPanel.classList.add('hidden'); return; }
       if (!els.confirmModal.classList.contains('hidden')) { closeConfirmModal(false); return; }
       if (!els.cropModal.classList.contains('hidden')) { closeImageCropper(null); return; }
