@@ -1642,21 +1642,56 @@ function createDatabase(options = {}) {
           stmts.insertMembership.run(sid, userId, exSrv.owner_id === userId ? `${sid}:owner` : `${sid}:member`, now);
         }
 
-        // Restore known server members (so offline member list persists even after cloud disk reset)
+        // Restore known server members (deduplicating old sessionless ghost clones with same nickname)
         const savedMembers = Array.isArray(srv.members) ? srv.members.slice(0, 100) : [];
         const activeSrv = stmts.getServer.get(sid);
         if (activeSrv && savedMembers.length > 0) {
-          for (const rm of savedMembers) {
+          const seenNormNames = new Set();
+          const selfNorm = String(name || '').trim().toLocaleLowerCase('tr-TR');
+          if (selfNorm) seenNormNames.add(selfNorm);
+          for (const existingMem of stmts.getServerMembers.all(sid)) {
+            const en = String(existingMem.name || '').trim().toLocaleLowerCase('tr-TR');
+            if (en) seenNormNames.add(en);
+          }
+          // Prefer server owner first so owner's real ID wins over any older ghost clone
+          const sortedSaved = [...savedMembers].sort((a, b) => {
+            const aOwn = a?.id === activeSrv.owner_id ? 1 : 0;
+            const bOwn = b?.id === activeSrv.owner_id ? 1 : 0;
+            return bOwn - aOwn;
+          });
+          for (const rm of sortedSaved) {
             const mid = String(rm?.id || '').trim();
-            if (!/^u_[a-f0-9]{8,32}$/.test(mid)) continue;
-            if (!stmts.getUser.get(mid)) {
-              const mName = String(rm.name || 'Üye').slice(0, 24);
-              const mAv = typeof rm.avatar === 'string' && rm.avatar.startsWith('data:image/') && rm.avatar.length <= 140 * 1024 ? rm.avatar : '';
+            if (!/^u_[a-f0-9]{8,32}$/.test(mid) || mid === userId) continue;
+            const mName = String(rm.name || 'Üye').slice(0, 24);
+            const mNorm = mName.trim().toLocaleLowerCase('tr-TR');
+            // Skip duplicate ghost IDs sharing the same nickname as an already-restored member/self
+            if (mNorm && seenNormNames.has(mNorm) && mid !== activeSrv.owner_id) continue;
+            if (mNorm) seenNormNames.add(mNorm);
+            const exUser = stmts.getUser.get(mid);
+            const mAv = typeof rm.avatar === 'string' && rm.avatar.startsWith('data:image/') && rm.avatar.length <= 140 * 1024 ? rm.avatar : '';
+            if (!exUser) {
               stmts.insertUser.run(mid, mName, mAv, now, now);
+            } else if (exUser.name === 'Kurucu' && mName && mName !== 'Kurucu') {
+              const hasSess = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE user_id = ? AND revoked = 0').get(mid)?.c || 0;
+              if (hasSess === 0) stmts.updateUserProfile.run(mName, mAv || exUser.avatar || '', now, mid);
             }
             if (!stmts.getMembership.get(sid, mid)) {
               const roleId = activeSrv.owner_id === mid ? `${sid}:owner` : `${sid}:member`;
               stmts.insertMembership.run(sid, mid, roleId, now);
+            }
+          }
+        }
+
+        // Prune any sessionless ghost member in this server whose nickname matches this authenticated user
+        const myNorm = String(name || '').trim().toLocaleLowerCase('tr-TR');
+        if (activeSrv && myNorm) {
+          for (const em of stmts.getServerMembers.all(sid)) {
+            if (em.id === userId || em.id === activeSrv.owner_id) continue;
+            if (String(em.name || '').trim().toLocaleLowerCase('tr-TR') === myNorm) {
+              const hasSess = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE user_id = ? AND revoked = 0').get(em.id)?.c || 0;
+              if (hasSess === 0) {
+                stmts.deleteMembership.run(sid, em.id);
+              }
             }
           }
         }

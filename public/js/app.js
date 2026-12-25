@@ -2415,14 +2415,27 @@ function savePcBackupNow() {
       if (!s?.id || s.isDm) continue;
       const old = prevMap.get(s.id) || {};
       const isCurrent = s.id === state.groupId;
-      const currentMembers = isCurrent && state.registeredMembers.size > 0
+      const rawCurrentMembers = isCurrent && state.registeredMembers.size > 0
         ? Array.from(state.registeredMembers.values()).slice(0, 100).map((m) => ({
             id: m.id,
             name: m.name,
             avatar: m.avatar || '',
             isOwner: Boolean(m.isOwner),
+            online: Boolean(m.online || state.members.has(m.id) || m.id === state.selfId),
           }))
         : (old.members || []);
+      // Deduplicate ghost clones by normalized nickname (prefer self -> online -> owner)
+      const dedupByName = new Map();
+      const scoreMem = (m) => (m.id === state.selfId ? 100 : 0) + (m.online ? 50 : 0) + (m.isOwner ? 25 : 0);
+      for (const m of rawCurrentMembers) {
+        if (!m?.id) continue;
+        const nk = String(m.name || '').trim().toLocaleLowerCase('tr-TR') || m.id;
+        const prevM = dedupByName.get(nk);
+        if (!prevM || scoreMem(m) > scoreMem(prevM)) {
+          dedupByName.set(nk, { id: m.id, name: m.name, avatar: m.avatar || '', isOwner: Boolean(m.isOwner) });
+        }
+      }
+      const currentMembers = Array.from(dedupByName.values());
       nextMap.set(s.id, {
         id: s.id,
         name: s.name,
@@ -3189,11 +3202,30 @@ function renderRightOnline() {
   }
 
   const onlineList = [];
-  const offlineList = [];
+  const onlineNames = new Set();
+  const offlineByName = new Map();
   for (const m of allMap.values()) {
-    if (m.online || m.id === state.selfId) onlineList.push({ ...m, online: true });
-    else offlineList.push({ ...m, online: false, channelId: null, speaking: false });
+    const normName = String(m.name || '').trim().toLocaleLowerCase('tr-TR');
+    if (m.online || m.id === state.selfId) {
+      onlineList.push({ ...m, online: true });
+      if (normName) onlineNames.add(normName);
+    }
   }
+  for (const m of allMap.values()) {
+    if (m.online || m.id === state.selfId) continue;
+    const normName = String(m.name || '').trim().toLocaleLowerCase('tr-TR') || m.id;
+    // Çevrimiçi olan biriyle aynı isimdeki eski hayalet klonları gizle
+    if (onlineNames.has(normName)) continue;
+    const prevOff = offlineByName.get(normName);
+    if (
+      !prevOff ||
+      (m.isOwner && !prevOff.isOwner) ||
+      (Boolean(m.isOwner) === Boolean(prevOff.isOwner) && (m.lastSeenAt || 0) > (prevOff.lastSeenAt || 0))
+    ) {
+      offlineByName.set(normName, { ...m, online: false, channelId: null, speaking: false });
+    }
+  }
+  const offlineList = Array.from(offlineByName.values());
 
   onlineList.sort((a, b) => {
     if (a.id === state.selfId) return -1;
