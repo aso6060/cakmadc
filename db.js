@@ -1787,6 +1787,7 @@ function createDatabase(options = {}) {
 
 module.exports = {
   createDatabase,
+  resolveDataDir,
   PERM_VIEW_HISTORY,
   PERM_SEND_MESSAGES,
   PERM_MANAGE_CHANNELS,

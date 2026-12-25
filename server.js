@@ -6,6 +6,7 @@ const express = require('express');
 const { WebSocketServer } = require('ws');
 const {
   createDatabase,
+  resolveDataDir,
   PERM_VIEW_HISTORY,
   PERM_SEND_MESSAGES,
   PERM_MANAGE_CHANNELS,
@@ -15,6 +16,7 @@ const {
   PERM_DELETE_SERVER,
 } = require('./db');
 const { createMusicService } = require('./music');
+const { createCloudSync } = require('./cloud-sync');
 
 const DEFAULT_PORT = Number(process.env.PORT) || 3000;
 const DEFAULT_HOST = process.env.HOST || '0.0.0.0';
@@ -88,8 +90,65 @@ const sendJson = (ws, p) => {
   if (ws && ws.readyState === 1) ws.send(JSON.stringify(p));
 };
 
+const MUTATING_STORE_METHODS = new Set([
+  'registerUser',
+  'revokeSession',
+  'updateUserProfile',
+  'setUserLastLocation',
+  'createNewServer',
+  'createChannel',
+  'deleteChannel',
+  'reorderChannels',
+  'getOrCreateDm',
+  'updateServerMeta',
+  'kickMember',
+  'leaveServer',
+  'deleteServer',
+  'createInvite',
+  'revokeInvite',
+  'redeemInvite',
+  'createMessage',
+  'editMessage',
+  'forwardMessage',
+  'createPollMessage',
+  'votePoll',
+  'closePoll',
+  'deleteMessage',
+  'toggleReaction',
+  'togglePinMessage',
+  'saveMessageForUser',
+  'unsaveMessageForUser',
+  'saveAttachmentRecord',
+  'setUserPublicKey',
+  'upsertE2eeKeyEnvelope',
+  'deleteUserServerE2eeKeys',
+  'restoreClientBackup',
+]);
+
 function createSeseGelServer(options = {}) {
-  const store = createDatabase({ dataDir: options.dataDir });
+  const dataDir = resolveDataDir(options.dataDir);
+  const cloudSync = options.cloudSync || createCloudSync({
+    dataDir,
+    databaseUrl: options.databaseUrl !== undefined ? options.databaseUrl : process.env.DATABASE_URL,
+    adapter: options.cloudSyncAdapter || null,
+  });
+  const rawStore = createDatabase({ dataDir });
+  cloudSync.attachStore(rawStore);
+  const store = cloudSync.enabled
+    ? new Proxy(rawStore, {
+        get(target, prop, receiver) {
+          const val = Reflect.get(target, prop, receiver);
+          if (typeof val === 'function' && MUTATING_STORE_METHODS.has(String(prop))) {
+            return function (...args) {
+              const res = val.apply(target, args);
+              cloudSync.markDirty();
+              return res;
+            };
+          }
+          return val;
+        },
+      })
+    : rawStore;
   const music = createMusicService({
     fetchImpl: options.fetchImpl,
     getApiKey: options.getYoutubeApiKey,
@@ -513,7 +572,8 @@ function createSeseGelServer(options = {}) {
     res.json({
       ok: true,
       app: 'ÇakmaDC-Cloud',
-      storage: 'sqlite',
+      storage: cloudSync.enabled ? 'sqlite+postgres-sync' : 'sqlite',
+      cloudSync: cloudSync.getStatus(),
       dataDir: store.dataDir,
       groups: dbStats.servers,
       users: dbStats.users,
@@ -1811,6 +1871,7 @@ function createSeseGelServer(options = {}) {
   return {
     store,
     music,
+    cloudSync,
     start(port = DEFAULT_PORT, host = DEFAULT_HOST) {
       return new Promise((resolve, reject) => {
         server.once('error', reject);
@@ -1820,10 +1881,11 @@ function createSeseGelServer(options = {}) {
         });
       });
     },
-    stop() {
+    async stop() {
       clearInterval(hb);
       clearInterval(rlPruneTimer);
       music.destroy();
+      await cloudSync.close();
       return new Promise((resolve) => {
         wss.close(() => {
           server.close(() => {
@@ -1836,10 +1898,39 @@ function createSeseGelServer(options = {}) {
   };
 }
 
+async function startMainServer() {
+  const dataDir = resolveDataDir();
+  const cloudSync = createCloudSync({ dataDir, databaseUrl: process.env.DATABASE_URL });
+  if (cloudSync.enabled) {
+    const r = await cloudSync.restoreIfNeeded();
+    if (r.restored) {
+      console.log(`[cloud-sync] Bulut PostgreSQL yedeğinden geri yüklendi (${Math.round(r.bytes / 1024)} KB -> ${Math.round(r.compressedBytes / 1024)} KB gzip).`);
+    } else {
+      console.log(`[cloud-sync] Aktif (${r.reason}).`);
+    }
+  }
+  const srv = createSeseGelServer({ dataDir, cloudSync });
+  const { port, dbPath } = await srv.start(DEFAULT_PORT, DEFAULT_HOST);
+  console.log(`ÇakmaDC Sunucusu calisiyor (Port: ${port}, SQLite: ${dbPath}, CloudSync: ${cloudSync.enabled ? 'ON' : 'OFF'})`);
+
+  let shuttingDown = false;
+  const gracefulShutdown = async (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[server] ${sig} alındı — bulut yedeği kaydedilip kapatılıyor...`);
+    try { await srv.stop(); } catch {}
+    process.exit(0);
+  };
+  process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+  process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+  return srv;
+}
+
 if (require.main === module) {
-  createSeseGelServer().start(DEFAULT_PORT, DEFAULT_HOST).then(({ port, dbPath }) => {
-    console.log(`ÇakmaDC Sunucusu calisiyor (Port: ${port}, SQLite: ${dbPath})`);
+  startMainServer().catch((err) => {
+    console.error('Sunucu başlatma hatası:', err);
+    process.exit(1);
   });
 }
 
-module.exports = { createSeseGelServer };
+module.exports = { createSeseGelServer, startMainServer };
