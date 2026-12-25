@@ -238,6 +238,38 @@ function createSeseGelServer(options = {}) {
     }
   }
 
+  const voiceChannelStartedAt = new Map(); // `${serverId}:${channelId}` -> startedAt ms
+
+  function getServerVoiceDurations(serverId) {
+    const out = {};
+    if (!serverId) return out;
+    const prefix = `${serverId}:`;
+    for (const [k, ts] of voiceChannelStartedAt.entries()) {
+      if (k.startsWith(prefix)) out[k.slice(prefix.length)] = ts;
+    }
+    return out;
+  }
+
+  function syncVoiceChannelDuration(serverId, channelId, humanCount) {
+    if (!serverId || !channelId) return;
+    const key = `${serverId}:${channelId}`;
+    let changed = false;
+    if (humanCount > 0 && !voiceChannelStartedAt.has(key)) {
+      voiceChannelStartedAt.set(key, Date.now());
+      changed = true;
+    } else if (humanCount === 0 && voiceChannelStartedAt.has(key)) {
+      voiceChannelStartedAt.delete(key);
+      changed = true;
+    }
+    if (changed) {
+      broadcastRoom(serverId, {
+        type: 'voice-durations-updated',
+        serverId,
+        voiceDurations: getServerVoiceDurations(serverId),
+      });
+    }
+  }
+
   function countVoiceHumans(serverId, channelId) {
     if (!serverId || !channelId) return 0;
     let count = 0;
@@ -320,7 +352,9 @@ function createSeseGelServer(options = {}) {
       },
       conn.user.id
     );
-    music.onVoiceChannelMembersChanged(prevSrv, prevCh, countVoiceHumans(prevSrv, prevCh), broadcastMusicRoom);
+    const remCount = countVoiceHumans(prevSrv, prevCh);
+    syncVoiceChannelDuration(prevSrv, prevCh, remCount);
+    music.onVoiceChannelMembersChanged(prevSrv, prevCh, remCount, broadcastMusicRoom);
     return true;
   }
 
@@ -615,6 +649,7 @@ function createSeseGelServer(options = {}) {
           memberPubKeys: store.getServerMemberPublicKeys(serverId),
         },
         musicBots: music.getServerBots(serverId),
+        voiceDurations: getServerVoiceDurations(serverId),
         serverNow: Date.now(),
         maxPeersPerChannel: MAX_PEERS_PER_CHANNEL,
       });
@@ -1106,9 +1141,13 @@ function createSeseGelServer(options = {}) {
           selfUser.id
         );
         if (fromChannelId && fromChannelId !== target.id) {
-          music.onVoiceChannelMembersChanged(targetSid, fromChannelId, countVoiceHumans(targetSid, fromChannelId), broadcastMusicRoom);
+          const prevCnt = countVoiceHumans(targetSid, fromChannelId);
+          syncVoiceChannelDuration(targetSid, fromChannelId, prevCnt);
+          music.onVoiceChannelMembersChanged(targetSid, fromChannelId, prevCnt, broadcastMusicRoom);
         }
-        music.onVoiceChannelMembersChanged(targetSid, target.id, countVoiceHumans(targetSid, target.id), broadcastMusicRoom);
+        const curCnt = countVoiceHumans(targetSid, target.id);
+        syncVoiceChannelDuration(targetSid, target.id, curCnt);
+        music.onVoiceChannelMembersChanged(targetSid, target.id, curCnt, broadcastMusicRoom);
         sendJson(ws, { type: 'music-state', ...music.getRoomSnapshot(targetSid, target.id) });
         return;
       }

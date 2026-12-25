@@ -376,9 +376,117 @@ class CakmaScreenCaptureProcessor extends AudioWorkletProcessor {
   }
 }
 
+class CakmaRnnoiseProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.ready = false;
+    this.bypass = true;
+    this.ex = null;
+    this.mem = null;
+    this.st = 0;
+    this.ptr = 0;
+    this.inBuf = new Float32Array(480);
+    this.inPos = 0;
+    this.outRing = new Float32Array(4096);
+    this.outRead = 0;
+    this.outWrite = 0;
+    this.outAvail = 0;
+
+    this.port.onmessage = async (e) => {
+      const d = e.data;
+      if (!d) return;
+      if (d.type === 'init-wasm' && d.bytes && !this.ex) {
+        try {
+          let memRef = null;
+          const res = await WebAssembly.instantiate(d.bytes, {
+            a: {
+              a: (req) => {
+                try {
+                  memRef.grow(Math.ceil((req - memRef.buffer.byteLength) / 65536));
+                  return 1;
+                } catch { return 0; }
+              },
+              b: (dst, src, num) => {
+                new Uint8Array(memRef.buffer).copyWithin(dst, src, src + num);
+              },
+            },
+          });
+          const ex = res.instance.exports;
+          memRef = ex.c;
+          ex.d();
+          const st = ex.f(0);
+          const ptr = ex.g(480 * 4);
+          this.ex = ex;
+          this.mem = ex.c;
+          this.st = st;
+          this.ptr = ptr;
+          this.ready = true;
+          this.bypass = false;
+          this.port.postMessage({ type: 'ready' });
+        } catch {
+          this.ready = false;
+          this.bypass = true;
+        }
+      } else if (d.type === 'bypass') {
+        this.bypass = Boolean(d.bypass);
+      } else if (d.type === 'destroy') {
+        this.ready = false;
+        this.bypass = true;
+        if (this.ex) {
+          try { if (this.st) this.ex.h(this.st); } catch {}
+          try { if (this.ptr) this.ex.i(this.ptr); } catch {}
+        }
+        this.ex = null;
+        this.mem = null;
+        this.st = 0;
+        this.ptr = 0;
+      }
+    };
+  }
+
+  process(inputs, outputs) {
+    const inp = inputs[0] && inputs[0][0];
+    const out = outputs[0] && outputs[0][0];
+    if (!inp || !out) return true;
+    const len = inp.length;
+    if (!this.ready || this.bypass || !this.ex) {
+      out.set(inp);
+      return true;
+    }
+    const mask = this.outRing.length - 1;
+    for (let i = 0; i < len; i++) {
+      this.inBuf[this.inPos++] = inp[i];
+      if (this.inPos === 480) {
+        this.inPos = 0;
+        const f32 = new Float32Array(this.mem.buffer, this.ptr, 480);
+        for (let k = 0; k < 480; k++) f32[k] = this.inBuf[k] * 32768.0;
+        this.ex.j(this.st, this.ptr, this.ptr);
+        const denoised = new Float32Array(this.mem.buffer, this.ptr, 480);
+        for (let k = 0; k < 480; k++) {
+          this.outRing[this.outWrite] = denoised[k] * (1.0 / 32768.0);
+          this.outWrite = (this.outWrite + 1) & mask;
+          if (this.outAvail < this.outRing.length) this.outAvail++;
+          else this.outRead = (this.outRead + 1) & mask;
+        }
+      }
+    }
+    if (this.outAvail >= len) {
+      for (let i = 0; i < len; i++) {
+        out[i] = this.outRing[this.outRead];
+        this.outRead = (this.outRead + 1) & mask;
+      }
+      this.outAvail -= len;
+    } else {
+      out.fill(0);
+    }
+    return true;
+  }
+}
+
 registerProcessor('cakma-capture', CakmaCaptureProcessor);
 registerProcessor('cakma-screen-capture', CakmaScreenCaptureProcessor);
 registerProcessor('cakma-playback', CakmaPlaybackProcessor);
+registerProcessor('cakma-rnnoise', CakmaRnnoiseProcessor);
 `;
 
 export class AudioEngine {
@@ -405,6 +513,11 @@ export class AudioEngine {
 
     this.captureWorklet = null;
     this.playbackWorklet = null;
+    this.rnnoiseWorklet = null;
+    this._rnnoiseWasmBytes = null;
+    this._deviceRecoverTimer = null;
+    this._recoveringDevices = false;
+    this.onDeviceRecovered = null;
 
     this.isMuted = false;
     this.isDeafened = false;
@@ -584,12 +697,14 @@ export class AudioEngine {
     await this._ensureWorklets();
     if (seq !== this._micInitSeq) return null;
     this._stopRawMic();
-    const ns = this.settings.noiseSuppressionMode !== 'off';
+    const mode = this.settings.noiseSuppressionMode;
+    const isAi = mode === 'ai';
+    const ns = mode !== 'off' && !isAi;
     const c = {
       echoCancellation: this.settings.echoCancellation,
       noiseSuppression: ns,
       autoGainControl: this.settings.autoGainControl,
-      channelCount: this.settings.audioBitrate >= 256 && !ns ? 2 : 1,
+      channelCount: this.settings.audioBitrate >= 256 && mode === 'off' ? 2 : 1,
     };
     if (this.settings.inputDeviceId && this.settings.inputDeviceId !== 'default') {
       c.deviceId = { ideal: this.settings.inputDeviceId };
@@ -614,9 +729,88 @@ export class AudioEngine {
     }
     this._stopRawMic();
     this.rawMicStream = stream;
+    const rawTrack = stream.getAudioTracks()[0];
+    if (rawTrack) {
+      rawTrack.addEventListener('ended', () => {
+        if (this.rawMicStream === stream) {
+          this.scheduleDeviceRecovery('mic-ended');
+        }
+      });
+    }
+    await this._syncRnnoiseNode();
     this._buildInputGraph();
     this.setMeterActive(true);
     return this.getProcessedTrack();
+  }
+
+  async _syncRnnoiseNode() {
+    const wantAi = this.settings.noiseSuppressionMode === 'ai';
+    if (!wantAi) {
+      this._destroyRnnoiseNode();
+      return;
+    }
+    if (!this.ctx || !this.workletLoaded) return;
+    if (!this._rnnoiseWasmBytes) {
+      try {
+        const res = await fetch('/vendor/rnnoise.wasm');
+        if (res.ok) this._rnnoiseWasmBytes = await res.arrayBuffer();
+      } catch {}
+    }
+    if (!this._rnnoiseWasmBytes || !this.ctx || this.ctx.state === 'closed') return;
+    if (!this.rnnoiseWorklet) {
+      try {
+        this.rnnoiseWorklet = new AudioWorkletNode(this.ctx, 'cakma-rnnoise', {
+          numberOfInputs: 1,
+          numberOfOutputs: 1,
+          outputChannelCount: [1],
+        });
+        const copy = this._rnnoiseWasmBytes.slice(0);
+        this.rnnoiseWorklet.port.postMessage({ type: 'init-wasm', bytes: copy }, [copy]);
+      } catch {
+        this.rnnoiseWorklet = null;
+      }
+    } else {
+      this.rnnoiseWorklet.port.postMessage({ type: 'bypass', bypass: false });
+    }
+  }
+
+  _destroyRnnoiseNode() {
+    if (this.rnnoiseWorklet) {
+      try { this.rnnoiseWorklet.port.postMessage({ type: 'destroy' }); } catch {}
+      try { this.rnnoiseWorklet.disconnect(); } catch {}
+      this.rnnoiseWorklet = null;
+    }
+    this._rnnoiseWasmBytes = null;
+  }
+
+  scheduleDeviceRecovery(reason = 'devicechange') {
+    if (!this.rawMicStream && this.peerOutputs.size === 0) return;
+    clearTimeout(this._deviceRecoverTimer);
+    this._deviceRecoverTimer = setTimeout(() => {
+      this._deviceRecoverTimer = null;
+      this._runDeviceRecovery(reason);
+    }, 750);
+  }
+
+  async _runDeviceRecovery(reason) {
+    if (this._recoveringDevices) return;
+    this._recoveringDevices = true;
+    try {
+      await this._applyOutputDeviceToAll();
+      if (this.rawMicStream) {
+        const curTrack = this.rawMicStream.getAudioTracks()[0];
+        const broken = !curTrack || curTrack.readyState !== 'live' || reason === 'mic-ended';
+        if (broken) {
+          const newTrack = await this.initMicrophone();
+          if (newTrack && this.onDeviceRecovered) {
+            this.onDeviceRecovered(newTrack, reason);
+          }
+        }
+      }
+    } catch {}
+    finally {
+      this._recoveringDevices = false;
+    }
   }
 
   _stopRawMic() {
@@ -671,10 +865,12 @@ export class AudioEngine {
       this.pttPressed = false;
       this.externalPttActive = false;
       this._stopRawMic();
+      this._destroyRnnoiseNode();
       this.isSpeaking = false;
     }
     if (resetContext && releaseMic && this.ctx) {
       this._cancelIdleSuspend();
+      this._destroyRnnoiseNode();
       try { this.captureWorklet?.disconnect(); } catch {}
       try { this.playbackWorklet?.disconnect(); } catch {}
       try { this.highpass?.disconnect(); } catch {}
@@ -745,7 +941,13 @@ export class AudioEngine {
       this.micSource = null;
     }
     this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
-    this.micSource.connect(this.highpass);
+    if (this.rnnoiseWorklet && this.settings.noiseSuppressionMode === 'ai') {
+      try { this.rnnoiseWorklet.disconnect(); } catch {}
+      this.micSource.connect(this.rnnoiseWorklet);
+      this.rnnoiseWorklet.connect(this.highpass);
+    } else {
+      this.micSource.connect(this.highpass);
+    }
     this._applyFilterParams();
   }
 
@@ -758,6 +960,13 @@ export class AudioEngine {
       this.lowpass.frequency.setTargetAtTime(11800, now, 0.02);
       this.compressor.threshold.setTargetAtTime(-4, now, 0.02);
       this.compressor.ratio.setTargetAtTime(1.1, now, 0.02);
+    } else if (mode === 'ai') {
+      // RNNoise neural denoiser already removed background noise — gentle 60Hz rumble rolloff + smooth leveling
+      this.highpass.frequency.setTargetAtTime(60, now, 0.02);
+      this.lowpass.frequency.setTargetAtTime(11800, now, 0.02);
+      this.compressor.threshold.setTargetAtTime(-14, now, 0.02);
+      this.compressor.ratio.setTargetAtTime(2.0, now, 0.02);
+      this.compressor.knee.setTargetAtTime(24, now, 0.02);
     } else if (mode === 'standard') {
       // Natural warm studio-like voice clarity (65Hz rumble cut + bright 11.5kHz ceiling + gentle 2:1 leveling)
       this.highpass.frequency.setTargetAtTime(65, now, 0.02);

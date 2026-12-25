@@ -1,4 +1,4 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=24';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=26';
 import { WebRTCMesh } from './webrtc.js?v=23';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
@@ -451,6 +451,7 @@ const state = {
   serverClockOffsetMs: 0,
   pingSamples: [],
   musicBots: [],
+  voiceDurations: {}, // { [channelId]: startedAtMs }
   musicState: null,
   musicQueueOpen: false,
   members: new Map(), // online members in viewed server
@@ -2779,6 +2780,42 @@ function renderTextChannels() {
   els.textChList.replaceChildren(frag);
 }
 
+let voiceDurationTimer = null;
+function formatElapsedDuration(startedAt) {
+  const sec = Math.max(0, Math.floor((Date.now() + (state.serverClockOffsetMs || 0) - startedAt) / 1000));
+  const h = Math.floor(sec / 3600);
+  const m = Math.floor((sec % 3600) / 60);
+  const s = sec % 60;
+  const pad = (n) => String(n).padStart(2, '0');
+  return h > 0 ? `${h}:${pad(m)}:${pad(s)}` : `${pad(m)}:${pad(s)}`;
+}
+
+function tickVoiceDurations() {
+  const tags = els.chList?.querySelectorAll?.('.voice-duration-tag[data-started-at]');
+  if (!tags || tags.length === 0) {
+    if (voiceDurationTimer) { clearInterval(voiceDurationTimer); voiceDurationTimer = null; }
+    return;
+  }
+  for (const el of tags) {
+    const ts = Number(el.dataset.startedAt) || 0;
+    if (ts > 0) el.textContent = formatElapsedDuration(ts);
+  }
+}
+
+function syncVoiceDurationTimer() {
+  const hasAny = state.voiceDurations && Object.keys(state.voiceDurations).length > 0;
+  const visible = !state.appHidden && !document.hidden;
+  if (hasAny && visible) {
+    if (!voiceDurationTimer) {
+      voiceDurationTimer = setInterval(tickVoiceDurations, 1000);
+    }
+    tickVoiceDurations();
+  } else if (voiceDurationTimer) {
+    clearInterval(voiceDurationTimer);
+    voiceDurationTimer = null;
+  }
+}
+
 function renderChannels() {
   els.sbSrvName.textContent = state.serverName;
   renderAvatar(els.sbGroupIcon, state.serverName, state.serverIcon);
@@ -2799,12 +2836,17 @@ function renderChannels() {
     const row = document.createElement('div');
     row.className = `channel-row${active ? ' active' : ''}${connectingHere ? ' is-connecting' : ''}${voiceBusy ? ' is-busy' : ''}`;
     row.setAttribute('aria-disabled', voiceBusy ? 'true' : 'false');
+    const startedAt = inCh.length > 0 ? Number(state.voiceDurations?.[ch.id] || 0) : 0;
+    const durHtml = startedAt > 0
+      ? `<span class="voice-duration-tag" data-started-at="${startedAt}" title="Sesli sohbet süresi">${formatElapsedDuration(startedAt)}</span>`
+      : '';
     row.innerHTML = `
       <div class="channel-row-left">
         <span class="channel-speaker">${ICONS.speaker}</span>
         <span class="channel-title">${escapeHtml(ch.name)}</span>
       </div>
       <div class="channel-row-right">
+        ${durHtml}
         <span class="channel-count">${connectingHere ? '...' : `${inCh.length}/${state.maxPeersPerChannel}`}</span>
       </div>`;
 
@@ -2923,6 +2965,7 @@ function renderChannels() {
     frag.appendChild(block);
   }
   els.chList.replaceChildren(frag);
+  syncVoiceDurationTimer();
 }
 
 function renderRightOnline() {
@@ -3837,6 +3880,11 @@ function openWs() {
       initMusicPlayer();
       musicPlayer.applyRoomState(msg);
       renderMusicPanel();
+    } else if (msg.type === 'voice-durations-updated') {
+      if (msg.serverId === state.groupId) {
+        state.voiceDurations = msg.voiceDurations && typeof msg.voiceDurations === 'object' ? msg.voiceDurations : {};
+        renderChannels();
+      }
     } else if (msg.type === 'music-bots-updated') {
       if (msg.serverId === state.groupId) {
         state.musicBots = Array.isArray(msg.bots) ? msg.bots : [];
@@ -3923,6 +3971,7 @@ function openWs() {
       state.activeTextChannelId = msg.activeTextChannelId || state.textChannels[0]?.id || 'genel';
       state.channels = msg.channels || [];
       state.musicBots = Array.isArray(msg.musicBots) ? msg.musicBots : [];
+      state.voiceDurations = msg.voiceDurations && typeof msg.voiceDurations === 'object' ? msg.voiceDurations : {};
       if (typeof msg.serverNow === 'number') state.serverClockOffsetMs = Math.round(msg.serverNow - Date.now());
       state.maxPeersPerChannel = msg.maxPeersPerChannel || 12;
 
@@ -5970,6 +6019,10 @@ function bindEvents() {
     els.meterStat.textContent = state.muted || state.deafened ? 'Kapalı' : gateOpen ? 'İletiliyor' : 'Sessiz';
   };
   audioEngine.onAutoplayBlocked = (blocked) => els.autoplayBtn.classList.toggle('hidden', !blocked);
+  audioEngine.onDeviceRecovered = (newTrack) => {
+    if (mesh && newTrack) mesh.replaceAudioTrack(newTrack);
+    showToast('Ses cihazı değişikliği algılandı — mikrofon otomatik bağlandı', 'success');
+  };
   els.autoplayBtn.addEventListener('click', () => {
     audioEngine.ensureContext();
     audioEngine.unlockAllPeerAudio();
@@ -6915,9 +6968,15 @@ function bindEvents() {
     audioEngine.playSound('unmute');
     showToast('Tüm ayarlar ve kısayollar sıfırlandı', 'success');
   });
-  navigator.mediaDevices?.addEventListener?.('devicechange', () => populateDevices());
+  navigator.mediaDevices?.addEventListener?.('devicechange', () => {
+    populateDevices();
+    if (voiceConn.status === 'connected' || audioEngine.rawMicStream) {
+      audioEngine.scheduleDeviceRecovery('devicechange');
+    }
+  });
   document.addEventListener('visibilitychange', () => {
     setAppHidden(document.hidden);
+    syncVoiceDurationTimer();
     if (!document.hidden) {
       state.windowFocused = true;
       clearChannelUnread(state.groupId, state.activeTextChannelId);
