@@ -609,6 +609,11 @@ function createSeseGelServer(options = {}) {
         pinnedMessages,
         savedMessages,
         jumpMessageId: resolvedJumpId,
+        e2ee: {
+          initialized: store.hasServerE2eeInitialized(serverId),
+          myEnvelopes: store.getUserServerKeyEnvelopes(serverId, selfUser.id),
+          memberPubKeys: store.getServerMemberPublicKeys(serverId),
+        },
         musicBots: music.getServerBots(serverId),
         serverNow: Date.now(),
         maxPeersPerChannel: MAX_PEERS_PER_CHANNEL,
@@ -750,6 +755,97 @@ function createSeseGelServer(options = {}) {
       }
 
       // ---- SERVER MANAGEMENT (AVAILABLE EVEN WITH 0 SERVERS) ----
+      if (data.type === 'e2ee-register-key') {
+        const pubKey = typeof data.pubKey === 'string' ? data.pubKey.trim() : '';
+        if (store.setUserPublicKey(selfUser.id, pubKey)) {
+          const srvs = store.getUserServers(selfUser.id);
+          for (const s of srvs) {
+            const members = store.getServerMembers(s.id);
+            for (const m of members) {
+              if (m.id === selfUser.id) continue;
+              const conn = liveUsers.get(m.id);
+              if (conn && conn.ws.readyState === 1) {
+                sendJson(conn.ws, {
+                  type: 'e2ee-member-pubkey',
+                  serverId: s.id,
+                  userId: selfUser.id,
+                  pubKey,
+                });
+              }
+            }
+          }
+        }
+        return;
+      }
+
+      if (data.type === 'e2ee-publish-envelopes') {
+        if (!checkRateLimit(`e2ee:${selfUser.id}`, 40, 60_000)) return;
+        const targetSid = sanitizeId(data.serverId) || selfConn.viewServerId;
+        if (!targetSid || !store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY).ok) return;
+        const list = Array.isArray(data.envelopes) ? data.envelopes.slice(0, 100) : [];
+        for (const env of list) {
+          const targetUid = sanitizeId(env?.targetUserId);
+          if (!targetUid) continue;
+          const savedEnv = store.upsertE2eeKeyEnvelope({
+            serverId: targetSid,
+            targetUserId: targetUid,
+            keyVersion: env.keyVersion || 1,
+            senderId: selfUser.id,
+            senderPubKey: env.senderPubKey,
+            iv: env.iv,
+            wrappedKey: env.wrappedKey,
+          });
+          if (savedEnv) {
+            const conn = liveUsers.get(targetUid);
+            if (conn && conn.ws.readyState === 1) {
+              sendJson(conn.ws, {
+                type: 'e2ee-key-envelope',
+                serverId: targetSid,
+                envelope: {
+                  serverId: targetSid,
+                  userId: targetUid,
+                  keyVersion: Number(env.keyVersion) || 1,
+                  senderId: selfUser.id,
+                  senderPubKey: env.senderPubKey,
+                  iv: env.iv,
+                  wrappedKey: env.wrappedKey,
+                },
+              });
+            }
+          }
+        }
+        return;
+      }
+
+      if (data.type === 'e2ee-request-key') {
+        if (!checkRateLimit(`e2req:${selfUser.id}`, 20, 60_000)) return;
+        const targetSid = sanitizeId(data.serverId) || selfConn.viewServerId;
+        if (!targetSid || !store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY).ok) return;
+        const pubKey = typeof data.pubKey === 'string' ? data.pubKey.trim() : '';
+        if (pubKey) store.setUserPublicKey(selfUser.id, pubKey);
+        const existing = store.getUserServerKeyEnvelopes(targetSid, selfUser.id);
+        if (existing.length > 0) {
+          for (const envelope of existing) {
+            sendJson(ws, { type: 'e2ee-key-envelope', serverId: targetSid, envelope });
+          }
+          return;
+        }
+        const members = store.getServerMembers(targetSid);
+        for (const m of members) {
+          if (m.id === selfUser.id) continue;
+          const conn = liveUsers.get(m.id);
+          if (conn && conn.ws.readyState === 1) {
+            sendJson(conn.ws, {
+              type: 'e2ee-key-needed',
+              serverId: targetSid,
+              requesterId: selfUser.id,
+              requesterPubKey: pubKey,
+            });
+          }
+        }
+        return;
+      }
+
       if (data.type === 'create-server') {
         if (!checkRateLimit(`csrv:${selfUser.id}`, 5, 60_000)) {
           sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı sunucu oluşturuyorsun, biraz bekle.' });
@@ -1304,7 +1400,14 @@ function createSeseGelServer(options = {}) {
         const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
         const auth = store.canAccessChannel(currentServerId, selfUser.id, chId, PERM_SEND_MESSAGES);
         if (!auth.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason }); return; }
-        const text = typeof data.text === 'string' ? data.text.trim().slice(0, 5000) : '';
+        const text = typeof data.text === 'string' ? data.text.trim().slice(0, 8000) : '';
+        const isE2eePayload = text.startsWith('e2ee:v');
+        const clientMentionIds = new Set(
+          Array.isArray(data.mentionUserIds)
+            ? data.mentionUserIds.slice(0, 20).map((id) => sanitizeId(id)).filter(Boolean)
+            : []
+        );
+        const clientMentionAll = Boolean(data.mentionEveryone);
         const attId = data.attachment && typeof data.attachment.id === 'string' && /^[a-f0-9]{8,24}$/.test(data.attachment.id)
           ? data.attachment.id
           : null;
@@ -1334,7 +1437,9 @@ function createSeseGelServer(options = {}) {
                 if (sm.id === selfUser.id) continue;
                 const targetConn = liveUsers.get(sm.id);
                 if (!targetConn || targetConn.ws.readyState !== 1) continue;
-                const isMention = detectMentionForUser(text, sm.name, replyAuthorId, sm.id);
+                const isMention = isE2eePayload
+                  ? (clientMentionAll || clientMentionIds.has(sm.id) || (replyAuthorId && replyAuthorId === sm.id))
+                  : detectMentionForUser(text, sm.name, replyAuthorId, sm.id);
                 sendJson(targetConn.ws, {
                   type: 'unread-ping',
                   serverId: currentServerId,
@@ -1344,7 +1449,8 @@ function createSeseGelServer(options = {}) {
                   messageId: saved.id,
                   from: selfUser.id,
                   authorName: selfUser.name,
-                  text: text.slice(0, 180),
+                  text: isE2eePayload ? (text.length <= 650 ? text : '') : text.slice(0, 180),
+                  isEncrypted: isE2eePayload,
                   hasAttachment: Boolean(saved.attachment),
                   isMention,
                 });

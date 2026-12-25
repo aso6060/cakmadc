@@ -278,6 +278,32 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 6,
+    name: 'e2ee_public_keys_and_envelopes',
+    up(db) {
+      const uCols = new Set(db.prepare('PRAGMA table_info(users)').all().map((c) => c.name));
+      if (!uCols.has('e2ee_pub_key')) {
+        db.exec("ALTER TABLE users ADD COLUMN e2ee_pub_key TEXT NOT NULL DEFAULT '';");
+      }
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS e2ee_keys (
+          server_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          key_version INTEGER NOT NULL DEFAULT 1,
+          sender_id TEXT NOT NULL,
+          sender_pub_key TEXT NOT NULL,
+          iv TEXT NOT NULL,
+          wrapped_key TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (server_id, user_id, key_version),
+          FOREIGN KEY (server_id) REFERENCES servers(id) ON DELETE CASCADE,
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_e2ee_keys_srv_user ON e2ee_keys(server_id, user_id);
+      `);
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
@@ -326,6 +352,31 @@ function createDatabase(options = {}) {
     getUser: db.prepare('SELECT id, name, avatar, created_at, last_seen_at, last_server_id, last_channel_id FROM users WHERE id = ?'),
     updateUserProfile: db.prepare('UPDATE users SET name = ?, avatar = ?, last_seen_at = ? WHERE id = ?'),
     updateUserLastLoc: db.prepare('UPDATE users SET last_server_id = ?, last_channel_id = ?, last_seen_at = ? WHERE id = ?'),
+    setUserPubKey: db.prepare('UPDATE users SET e2ee_pub_key = ?, last_seen_at = ? WHERE id = ?'),
+    getServerMemberPubKeys: db.prepare(`
+      SELECT u.id AS user_id, u.e2ee_pub_key AS pub_key
+      FROM memberships m
+      JOIN users u ON u.id = m.user_id
+      WHERE m.server_id = ? AND u.e2ee_pub_key != ''
+    `),
+    upsertE2eeKey: db.prepare(`
+      INSERT INTO e2ee_keys (server_id, user_id, key_version, sender_id, sender_pub_key, iv, wrapped_key, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(server_id, user_id, key_version) DO UPDATE SET
+        sender_id = excluded.sender_id,
+        sender_pub_key = excluded.sender_pub_key,
+        iv = excluded.iv,
+        wrapped_key = excluded.wrapped_key,
+        updated_at = excluded.updated_at
+    `),
+    getUserServerE2eeKeys: db.prepare(`
+      SELECT server_id, user_id, key_version, sender_id, sender_pub_key, iv, wrapped_key, updated_at
+      FROM e2ee_keys
+      WHERE server_id = ? AND user_id = ?
+      ORDER BY key_version ASC
+    `),
+    countServerE2eeKeys: db.prepare('SELECT COUNT(*) AS c FROM e2ee_keys WHERE server_id = ?'),
+    deleteUserServerE2eeKeys: db.prepare('DELETE FROM e2ee_keys WHERE server_id = ? AND user_id = ?'),
     clearUsersLastServer: db.prepare('UPDATE users SET last_server_id = NULL, last_channel_id = NULL WHERE last_server_id = ?'),
 
     insertSession: db.prepare('INSERT INTO sessions (token_hash, user_id, created_at, last_used_at, revoked) VALUES (?, ?, ?, ?, 0)'),
@@ -1358,6 +1409,60 @@ function createDatabase(options = {}) {
     return inv;
   }
 
+  function setUserPublicKey(userId, pubKeyJson) {
+    if (!userId || typeof pubKeyJson !== 'string' || pubKeyJson.length < 30 || pubKeyJson.length > 1024) return false;
+    try {
+      const parsed = JSON.parse(pubKeyJson);
+      if (parsed?.kty !== 'EC' || parsed?.crv !== 'P-256' || !parsed?.x || !parsed?.y || parsed?.d) return false;
+    } catch { return false; }
+    stmts.setUserPubKey.run(pubKeyJson, Date.now(), userId);
+    return true;
+  }
+
+  function getServerMemberPublicKeys(serverId) {
+    return stmts.getServerMemberPubKeys.all(serverId).map((r) => ({
+      userId: r.user_id,
+      pubKey: r.pub_key,
+    }));
+  }
+
+  function upsertE2eeKeyEnvelope({ serverId, targetUserId, keyVersion = 1, senderId, senderPubKey, iv, wrappedKey }) {
+    if (!serverId || !targetUserId || !senderId || !senderPubKey || !iv || !wrappedKey) return false;
+    if (!stmts.getMembership.get(serverId, senderId) || !stmts.getMembership.get(serverId, targetUserId)) return false;
+    const ver = Math.max(1, Math.min(1000, Number(keyVersion) || 1));
+    stmts.upsertE2eeKey.run(
+      serverId,
+      targetUserId,
+      ver,
+      senderId,
+      String(senderPubKey).slice(0, 1024),
+      String(iv).slice(0, 64),
+      String(wrappedKey).slice(0, 512),
+      Date.now()
+    );
+    return true;
+  }
+
+  function getUserServerKeyEnvelopes(serverId, userId) {
+    return stmts.getUserServerE2eeKeys.all(serverId, userId).map((r) => ({
+      serverId: r.server_id,
+      userId: r.user_id,
+      keyVersion: r.key_version,
+      senderId: r.sender_id,
+      senderPubKey: r.sender_pub_key,
+      iv: r.iv,
+      wrappedKey: r.wrapped_key,
+    }));
+  }
+
+  function hasServerE2eeInitialized(serverId) {
+    return (stmts.countServerE2eeKeys.get(serverId)?.c || 0) > 0;
+  }
+
+  function deleteUserServerE2eeKeys(serverId, userId) {
+    stmts.deleteUserServerE2eeKeys.run(serverId, userId);
+  }
+
   function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {}, savedMessages = [], lastServerId = null, lastChannelId = null }) {
     if (!userId || !sessionToken || !/^u_[a-f0-9]{8,32}$/.test(userId) || String(sessionToken).length < 16) {
       return { ok: false, error: 'Geçersiz yedek verisi.' };
@@ -1463,7 +1568,7 @@ function createDatabase(options = {}) {
               stmts.insertUser.run(authorId, String(m.name || 'Üye').slice(0, 24), '', Number(m.ts) || now, Number(m.ts) || now);
             }
             db.prepare('INSERT OR IGNORE INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-              .run(String(m.id).slice(0, 48), sid, chId, authorId, String(m.name || 'Üye').slice(0, 24), '', String(m.text).slice(0, 5000), Number(m.ts) || now);
+              .run(String(m.id).slice(0, 48), sid, chId, authorId, String(m.name || 'Üye').slice(0, 24), '', String(m.text).slice(0, 8000), Number(m.ts) || now);
           }
         }
       }
@@ -1558,6 +1663,12 @@ function createDatabase(options = {}) {
     unsaveMessageForUser,
     saveAttachmentRecord,
     findActiveInvite,
+    setUserPublicKey,
+    getServerMemberPublicKeys,
+    upsertE2eeKeyEnvelope,
+    getUserServerKeyEnvelopes,
+    hasServerE2eeInitialized,
+    deleteUserServerE2eeKeys,
     restoreClientBackup,
     getAttachment: (id) => stmts.getAttachment.get(id) || null,
     getStats: () => stmts.countStats.get(),

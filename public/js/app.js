@@ -1,6 +1,9 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=23';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=24';
 import { WebRTCMesh } from './webrtc.js?v=23';
 import { MusicPlayer } from './music-player.js?v=23';
+import { E2EEEngine } from './e2ee.js?v=25';
+
+const e2ee = new E2EEEngine();
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -541,6 +544,7 @@ const els = {
   sbProfBtn: $('sidebar-profile-btn'), sbAv: $('sidebar-avatar'), sbNick: $('sidebar-nick'), sbSub: $('sidebar-substatus'),
   btnMute: $('btn-mute'), btnDeafen: $('btn-deafen'), btnSettings: $('btn-settings'),
   headerChannelName: $('header-channel-name'),
+  e2eeBadge: $('e2ee-badge'),
   activeVoicePill: $('active-voice-pill'), copyInviteBtn: $('copy-invite-btn'),
   pingPill: $('ping-pill'), pingTxt: $('ping-text'),
   streamStage: $('stream-stage'), streamTitle: $('stream-title'), streamModeBadge: $('stream-mode-badge'),
@@ -926,6 +930,149 @@ function maybeRequestWebNotifPermission() {
   }
 }
 
+function extractMentionsFromPlaintext(text) {
+  const raw = String(text || '');
+  if (!raw.includes('@')) return { mentionUserIds: [], mentionEveryone: false };
+  const lower = raw.toLocaleLowerCase('tr-TR');
+  const mentionEveryone = /(?:^|\s)@(?:herkes|everyone)(?=$|[\s.,!?:;'"()\]])/i.test(lower);
+  const ids = new Set();
+  const checkMember = (m) => {
+    if (!m?.id || m.id === state.selfId) return;
+    const nm = String(m.name || '').trim().toLocaleLowerCase('tr-TR');
+    if (!nm) return;
+    const esc = nm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (new RegExp(`(?:^|\\s)@${esc}(?=$|[\\s.,!?:;'"()\\]])`, 'i').test(lower)) {
+      ids.add(m.id);
+    }
+  };
+  for (const m of state.members.values()) checkMember(m);
+  for (const m of state.registeredMembers.values()) checkMember(m);
+  return { mentionUserIds: Array.from(ids), mentionEveryone };
+}
+
+function updateE2eeBadgeUI(initialized = false) {
+  if (!els.e2eeBadge) return;
+  if (!e2ee.supported || !state.groupId) {
+    els.e2eeBadge.classList.add('hidden');
+    return;
+  }
+  if (e2ee.hasServerKey(state.groupId)) {
+    els.e2eeBadge.classList.remove('hidden', 'pending');
+    els.e2eeBadge.textContent = '🔒 E2EE';
+    els.e2eeBadge.title = 'Uçtan Uca Şifreli (AES-256-GCM) — Mesajlar cihazda şifrelenir, sunucu okuyamaz.';
+  } else if (initialized) {
+    els.e2eeBadge.classList.remove('hidden');
+    els.e2eeBadge.classList.add('pending');
+    els.e2eeBadge.textContent = '⏳ E2EE';
+    els.e2eeBadge.title = 'Sunucu şifreleme anahtarı diğer çevrimiçi üyeden bekleniyor...';
+  } else {
+    els.e2eeBadge.classList.add('hidden');
+  }
+}
+
+async function decryptMessageInPlace(serverId, msg) {
+  if (!msg || !serverId) return msg;
+  const rawMain = msg._rawText !== undefined ? msg._rawText : msg.text;
+  if (typeof rawMain === 'string' && e2ee.isEncryptedText(rawMain)) {
+    msg._rawText = rawMain;
+    const dec = await e2ee.decryptText(serverId, rawMain);
+    msg.text = dec.text;
+    msg._e2ee = true;
+    msg._e2eeLocked = !dec.ok;
+  }
+  if (msg.replyTo && typeof msg.replyTo.text === 'string') {
+    const rawRep = msg.replyTo._rawText !== undefined ? msg.replyTo._rawText : msg.replyTo.text;
+    if (e2ee.isEncryptedText(rawRep)) {
+      msg.replyTo._rawText = rawRep;
+      const decR = await e2ee.decryptText(serverId, rawRep);
+      msg.replyTo.text = decR.text;
+    }
+  }
+  return msg;
+}
+
+async function decryptMessageList(serverId, list) {
+  if (!Array.isArray(list) || !serverId) return;
+  await Promise.all(list.map((m) => decryptMessageInPlace(serverId, m)));
+}
+
+let e2eeRegisteredForUserId = null;
+async function ensureE2eeIdentityRegistered() {
+  if (!e2ee.supported || !state.selfId) return '';
+  const pub = await e2ee.initIdentity(state.selfId);
+  const bk = loadPcBackup();
+  if (bk?.e2eeRoomKeys) await e2ee.importServerKeysDump(bk.e2eeRoomKeys);
+  if (pub && e2eeRegisteredForUserId !== state.selfId && ws && ws.readyState === WebSocket.OPEN) {
+    e2eeRegisteredForUserId = state.selfId;
+    wsSend({ type: 'e2ee-register-key', pubKey: pub });
+  }
+  return pub;
+}
+
+async function publishE2eeEnvelopesForMembers(serverId, memberPubKeys = []) {
+  if (!e2ee.supported || !serverId || !e2ee.hasServerKey(serverId)) return;
+  const envelopes = [];
+  const targets = new Map();
+  if (state.selfId && e2ee.publicKeyJwkStr) targets.set(state.selfId, e2ee.publicKeyJwkStr);
+  for (const item of memberPubKeys || []) {
+    if (item?.userId && item?.pubKey) targets.set(item.userId, item.pubKey);
+  }
+  for (const [uid, pubKey] of targets.entries()) {
+    const env = await e2ee.wrapServerKeyForPeer(serverId, pubKey);
+    if (env) envelopes.push({ targetUserId: uid, ...env });
+  }
+  if (envelopes.length > 0) {
+    wsSend({ type: 'e2ee-publish-envelopes', serverId, envelopes });
+  }
+}
+
+async function syncServerE2ee(serverId, info) {
+  if (!e2ee.supported || !serverId) return;
+  const pub = await ensureE2eeIdentityRegistered();
+  const envelopes = Array.isArray(info?.myEnvelopes) ? info.myEnvelopes : [];
+  for (const env of envelopes) {
+    await e2ee.unwrapServerKeyFromEnvelope(serverId, env);
+  }
+  if (!e2ee.hasServerKey(serverId)) {
+    if (!info?.initialized) {
+      await e2ee.createServerKey(serverId, 1);
+      schedulePcBackupSave();
+    } else if (pub) {
+      wsSend({ type: 'e2ee-request-key', serverId, pubKey: pub });
+    }
+  }
+  if (e2ee.hasServerKey(serverId)) {
+    await publishE2eeEnvelopesForMembers(serverId, info?.memberPubKeys || []);
+  }
+  updateE2eeBadgeUI(Boolean(info?.initialized));
+}
+
+async function handleIncomingE2eeEnvelope(serverId, envelope) {
+  if (!e2ee.supported || !serverId || !envelope) return;
+  await ensureE2eeIdentityRegistered();
+  const ok = await e2ee.unwrapServerKeyFromEnvelope(serverId, envelope);
+  if (ok) {
+    schedulePcBackupSave();
+    if (serverId === state.groupId) {
+      updateE2eeBadgeUI(true);
+      await decryptMessageList(serverId, state.chatMessages);
+      await decryptMessageList(serverId, state.pinnedMessages);
+      renderChatHistory(true);
+      renderPinsUI();
+    }
+  }
+}
+
+async function handleE2eeKeyRequest(serverId, requesterId, requesterPubKey) {
+  if (!e2ee.supported || !serverId || !requesterId || !requesterPubKey) return;
+  await ensureE2eeIdentityRegistered();
+  if (!e2ee.hasServerKey(serverId)) return;
+  const env = await e2ee.wrapServerKeyForPeer(serverId, requesterPubKey);
+  if (env) {
+    wsSend({ type: 'e2ee-publish-envelopes', serverId, envelopes: [{ targetUserId: requesterId, ...env }] });
+  }
+}
+
 function triggerDesktopNotification({ title, body, serverId, channelId }) {
   if (isTauri) {
     tauriInvoke('flash_taskbar').catch(() => {});
@@ -947,7 +1094,7 @@ function triggerDesktopNotification({ title, body, serverId, channelId }) {
   }
 }
 
-function handleUnreadPing(msg) {
+async function handleUnreadPing(msg) {
   if (!msg || !msg.serverId || !msg.channelId || msg.from === state.selfId) return;
   const muted = state.mutedServers.has(msg.serverId);
   const isViewingHere =
@@ -978,10 +1125,19 @@ function handleUnreadPing(msg) {
   }
 
   if (shouldDesktopNotify) {
+    let bodyText = msg.text || '';
+    if (msg.isEncrypted || e2ee.isEncryptedText(bodyText)) {
+      if (bodyText && e2ee.hasServerKey(msg.serverId)) {
+        const dec = await e2ee.decryptText(msg.serverId, bodyText);
+        bodyText = dec.ok ? dec.text.slice(0, 180) : '🔒 Şifreli mesaj — görmek için tıkla';
+      } else {
+        bodyText = '🔒 Şifreli mesaj — görmek için tıkla';
+      }
+    }
     const title = msg.isMention
       ? `${msg.authorName} seni etiketledi (${msg.serverName} #${msg.channelName})`
       : `${msg.authorName} • ${msg.serverName} #${msg.channelName}`;
-    const body = msg.text || (msg.hasAttachment ? 'Dosya gönderdi' : 'Yeni mesaj');
+    const body = bodyText || (msg.hasAttachment ? 'Dosya gönderdi' : 'Yeni mesaj');
     triggerDesktopNotification({ title, body, serverId: msg.serverId, channelId: msg.channelId });
   }
 }
@@ -2133,10 +2289,12 @@ function savePcBackupNow() {
     if (state.groupId && state.activeTextChannelId) {
       const key = `${state.groupId}:${state.activeTextChannelId}`;
       msgsByCh[key] = (state.chatMessages || [])
-        .filter((m) => m && m.id && m.text)
+        .filter((m) => m && m.id && (m._rawText || m.text))
         .slice(-80)
-        .map((m) => ({ id: m.id, from: m.from || '', name: m.name || 'Üye', text: m.text, ts: m.ts || Date.now() }));
+        .map((m) => ({ id: m.id, from: m.from || '', name: m.name || 'Üye', text: m._rawText || m.text, ts: m.ts || Date.now() }));
     }
+
+    const e2eeRoomKeys = { ...(prev.e2eeRoomKeys || {}), ...e2ee.exportServerKeysDump() };
 
     const nextBk = {
       userId: state.session.userId,
@@ -2146,6 +2304,7 @@ function savePcBackupNow() {
       lastTextChannelId: state.activeTextChannelId || prev.lastTextChannelId || null,
       serverOrder: savedServerOrder.length > 0 ? savedServerOrder : (prev.serverOrder || []),
       savedMessages: Array.isArray(state.savedMessages) && state.savedMessages.length > 0 ? state.savedMessages : (prev.savedMessages || []),
+      e2eeRoomKeys,
       servers: Array.from(nextMap.values()),
       removedServerIds: Array.from(removedSet).slice(-100),
       messagesByChannel: msgsByCh,
@@ -3601,6 +3760,7 @@ function openWs() {
   sock.onopen = () => {
     if (sock !== ws) { try { sock.close(); } catch {} return; }
     opened = true;
+    e2eeRegisteredForUserId = null;
     clearTimeout(tout);
     const inviteCode = state.pendingInviteCode || '';
     state.pendingInviteCode = '';
@@ -3788,7 +3948,10 @@ function openWs() {
       const isSameChannelReconnect =
         !msg.jumpMessageId && state.chatKey === nextChatKey && state.seenMsgIds.size > 0 && Array.isArray(msg.missedMessages);
 
+      await syncServerE2ee(state.groupId, msg.e2ee || null);
+
       if (isSameChannelReconnect) {
+        await decryptMessageList(state.groupId, msg.missedMessages);
         for (const item of msg.missedMessages) {
           appendChat(item, true);
         }
@@ -3800,9 +3963,14 @@ function openWs() {
         state.latestSeq = msg.latestSeq ?? null;
         state.hasMoreHistory = Boolean(msg.hasMoreHistory);
         state.loadingOlderHistory = false;
-        const initial = Array.isArray(msg.chatHistory) ? msg.chatHistory : [];
-        state.chatMessages = initial.slice();
+        const initial = Array.isArray(msg.chatHistory) ? msg.chatHistory.slice() : [];
+        await decryptMessageList(state.groupId, initial);
+        state.chatMessages = initial;
         renderChatHistory(Boolean(msg.jumpMessageId));
+      }
+      await decryptMessageList(state.groupId, state.pinnedMessages);
+      if (Array.isArray(state.savedMessages)) {
+        await Promise.all(state.savedMessages.map((sm) => decryptMessageInPlace(sm.serverId || state.groupId, sm)));
       }
 
       syncProfileUI(false);
@@ -3851,6 +4019,8 @@ function openWs() {
       state.hasMoreHistory = Boolean(msg.hasMoreHistory);
       state.loadingOlderHistory = false;
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
+      await decryptMessageList(state.groupId, state.chatMessages);
+      await decryptMessageList(state.groupId, state.pinnedMessages);
       clearReplyTarget();
       clearChannelUnread(state.groupId, state.activeTextChannelId);
       renderTypingBar();
@@ -3899,8 +4069,10 @@ function openWs() {
       state.loadingOlderHistory = false;
       if (msg.channelId && msg.channelId !== state.activeTextChannelId) return;
       if (msg.mode === 'older' && Array.isArray(msg.messages)) {
+        await decryptMessageList(state.groupId, msg.messages);
         prependOlderMessages(msg.messages, Boolean(msg.hasMore), msg.oldestSeq ?? state.oldestSeq);
       } else if (msg.mode === 'missed' && Array.isArray(msg.messages)) {
+        await decryptMessageList(state.groupId, msg.messages);
         for (const item of msg.messages) appendChat(item, true);
       }
     } else if (msg.type === 'watchers-updated') {
@@ -4150,6 +4322,12 @@ function openWs() {
         if (!mesh) setupMesh();
         await mesh.handleSignal(msg.from, msg);
       }
+    } else if (msg.type === 'e2ee-key-envelope') {
+      await handleIncomingE2eeEnvelope(msg.serverId, msg.envelope);
+    } else if (msg.type === 'e2ee-key-needed') {
+      await handleE2eeKeyRequest(msg.serverId, msg.requesterId, msg.requesterPubKey);
+    } else if (msg.type === 'e2ee-member-pubkey') {
+      await handleE2eeKeyRequest(msg.serverId, msg.userId, msg.pubKey);
     } else if (msg.type === 'unread-ping') {
       handleUnreadPing(msg);
     } else if (msg.type === 'typing') {
@@ -4158,6 +4336,7 @@ function openWs() {
       if (msg.serverId && msg.serverId !== state.groupId) return;
       if (msg.channelId && msg.channelId !== state.activeTextChannelId) return;
       if (msg.id && state.seenMsgIds.has(msg.id)) return;
+      await decryptMessageInPlace(state.groupId, msg);
       // Mesaj atan kişinin "yazıyor..." göstergesini anında kapat
       if (msg.from) {
         const tKey = `${state.groupId}:${state.activeTextChannelId}:${msg.from}`;
@@ -4196,6 +4375,7 @@ function openWs() {
     } else if (msg.type === 'message-pin-updated') {
       if (msg.serverId !== state.groupId || msg.channelId !== state.activeTextChannelId) return;
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
+      await decryptMessageList(state.groupId, state.pinnedMessages);
       const targetMsg = state.chatMessages.find((m) => m.id === msg.messageId);
       if (targetMsg) targetMsg.pinned = Boolean(msg.pinned);
       const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
@@ -4219,6 +4399,7 @@ function openWs() {
       showToast(msg.pinned ? 'Mesaj kanala sabitlendi' : 'Mesaj sabitlemesi kaldırıldı', 'success');
     } else if (msg.type === 'saved-messages-updated') {
       state.savedMessages = Array.isArray(msg.savedMessages) ? msg.savedMessages : [];
+      await Promise.all(state.savedMessages.map((sm) => decryptMessageInPlace(sm.serverId || state.groupId, sm)));
       renderSavedMessagesUI();
       schedulePcBackupSave(true);
       if (msg.action === 'saved') showToast('Mesaj kaydedilenlere eklendi', 'success');
@@ -6273,7 +6454,7 @@ function bindEvents() {
     setTimeout(() => closeMentionPicker(), 120);
   });
 
-  els.chatForm.addEventListener('submit', (e) => {
+  els.chatForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     closeEmojiPicker();
     closeMentionPicker();
@@ -6285,9 +6466,18 @@ function bindEvents() {
       return;
     }
     const replyToId = state.replyingTo?.id || null;
-    wsSend({ type: 'chat', channelId: state.activeTextChannelId || 'genel', text: t, replyToId });
     els.chatIn.value = '';
     clearReplyTarget();
+    const { mentionUserIds, mentionEveryone } = extractMentionsFromPlaintext(t);
+    const wireText = e2ee.hasServerKey(state.groupId) ? await e2ee.encryptText(state.groupId, t) : t;
+    wsSend({
+      type: 'chat',
+      channelId: state.activeTextChannelId || 'genel',
+      text: wireText,
+      replyToId,
+      mentionUserIds,
+      mentionEveryone,
+    });
   });
 
   els.chatReplyCancel.addEventListener('click', clearReplyTarget);
