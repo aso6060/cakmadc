@@ -1,4 +1,4 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=28';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=30';
 import { WebRTCMesh } from './webrtc.js?v=28';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
@@ -41,6 +41,7 @@ const STORAGE_RECENT_EMOJIS = 'cakmadc_recent_emojis_v1';
 const STORAGE_SERVER_ORDER = 'cakmadc_server_order_v1';
 const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
 const STORAGE_PC_BACKUP = 'cakmadc_pc_backup_v1';
+const STORAGE_READ_STATE = 'cakmadc_read_state_v1';
 
 // Tek sabit sunucu adresi (kullanıcı elle adres girmez)
 const DEFAULT_CLOUD_SERVER = 'https://cakmadc-kabw.onrender.com';
@@ -337,8 +338,59 @@ const savedSettings = {
   ...rawSettings,
   keybinds: { ...DEFAULT_AUDIO_SETTINGS.keybinds, ...(rawSettings.keybinds || {}) },
 };
+if (!rawSettings._v123SoundMigrated) {
+  savedSettings.chatSounds = false;
+  savedSettings._v123SoundMigrated = true;
+  saveJson(STORAGE_SETTINGS, savedSettings);
+}
 const savedPeerVolumes = loadJson(STORAGE_PEER_VOLS, {});
 const savedStreamVolumes = loadJson(STORAGE_STREAM_VOLS, {});
+
+function loadReadStateMap() {
+  try {
+    const raw = localStorage.getItem(STORAGE_READ_STATE);
+    const parsed = raw ? JSON.parse(raw) : {};
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const clean = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const n = Number(v);
+      if (typeof k === 'string' && k.includes(':') && Number.isFinite(n) && n >= 0) clean[k] = n;
+    }
+    return clean;
+  } catch {
+    return {};
+  }
+}
+
+let readStateMap = loadReadStateMap();
+let readStateSaveTimer = null;
+
+function saveReadState(persistBackup = true) {
+  try { localStorage.setItem(STORAGE_READ_STATE, JSON.stringify(readStateMap)); } catch {}
+  if (persistBackup) {
+    clearTimeout(readStateSaveTimer);
+    readStateSaveTimer = setTimeout(() => schedulePcBackupSave(), 800);
+  }
+}
+
+function getLastReadSeq(serverId, channelId) {
+  if (!serverId || !channelId) return null;
+  const key = `${serverId}:${channelId}`;
+  if (!Object.prototype.hasOwnProperty.call(readStateMap, key)) return null;
+  const n = Number(readStateMap[key]);
+  return Number.isFinite(n) && n >= 0 ? n : null;
+}
+
+function markChannelRead(serverId, channelId, seq) {
+  if (!serverId || !channelId) return;
+  const key = `${serverId}:${channelId}`;
+  const targetSeq = Number.isFinite(Number(seq)) && Number(seq) >= 0 ? Number(seq) : 0;
+  const prev = Object.prototype.hasOwnProperty.call(readStateMap, key) ? Number(readStateMap[key]) : -1;
+  if (targetSeq > prev || prev < 0) {
+    readStateMap[key] = targetSeq;
+    saveReadState(true);
+  }
+}
 
 function loadServerOrder() {
   try {
@@ -482,11 +534,13 @@ const state = {
   seenMsgIds: new Set(),
   oldestSeq: null,
   latestSeq: null,
+  resumeAfterSeq: null,
   hasMoreHistory: false,
   loadingOlderHistory: false,
   appHidden: false,
   windowFocused: typeof document !== 'undefined' ? !document.hidden : true,
   unreadByChannel: new Map(), // "serverId:channelId" -> { count, mentions }
+  serverVoiceCounts: new Map(), // serverId -> active voice member count
   mutedServers: (() => {
     try {
       const parsed = JSON.parse(localStorage.getItem('cakmadc_muted_servers_v1') || '[]');
@@ -1146,7 +1200,7 @@ async function handleUnreadPing(msg) {
 
   if (msg.isMention && !isViewingHere) {
     audioEngine.playSound('mention');
-  } else if (shouldDesktopNotify) {
+  } else if (!isViewingHere && audioEngine.settings.chatSounds) {
     audioEngine.playSound('chat');
   }
 
@@ -1231,34 +1285,62 @@ function updateMentionPickerFromInput() {
   const query = m[2].toLocaleLowerCase('tr-TR');
   state.mentionStartPos = caret - m[2].length - 1;
 
+  const memberCandidates = [];
+  const seenNames = new Set();
+  const pushMem = (id, name, online) => {
+    const nm = String(name || '').trim();
+    if (!nm) return;
+    const norm = nm.toLocaleLowerCase('tr-TR');
+    if (seenNames.has(norm)) return;
+    seenNames.add(norm);
+    const isSelf = Boolean(state.selfId && id === state.selfId);
+    memberCandidates.push({
+      insertName: nm,
+      norm,
+      online: Boolean(online || isSelf),
+      isSelf,
+      sub: isSelf ? 'Sen' : (online ? 'Çevrimiçi' : 'Çevrimdışı'),
+    });
+  };
+  for (const mem of state.members.values()) pushMem(mem.id, mem.name, true);
+  for (const rm of state.registeredMembers.values()) pushMem(rm.id, rm.name, Boolean(rm.online));
+  if (state.selfId && profile?.name) pushMem(state.selfId, profile.name, true);
+
+  const matchedMembers = memberCandidates
+    .filter((item) => !query || item.norm.includes(query))
+    .sort((a, b) => {
+      if (query) {
+        const aPre = a.norm.startsWith(query) ? 1 : 0;
+        const bPre = b.norm.startsWith(query) ? 1 : 0;
+        if (aPre !== bPre) return bPre - aPre;
+      }
+      if (a.online !== b.online) return a.online ? -1 : 1;
+      return a.insertName.localeCompare(b.insertName, 'tr');
+    });
+
   const candidates = [];
-  const seen = new Set();
-  if ('herkes'.includes(query) || 'everyone'.includes(query)) {
+  for (const item of matchedMembers) {
+    candidates.push({ insertName: item.insertName, sub: item.sub });
+    if (candidates.length >= 7) break;
+  }
+  if (!query || 'herkes'.includes(query) || 'everyone'.includes(query)) {
     candidates.push({ insertName: 'herkes', sub: 'Sunucudaki herkesi etiketle' });
   }
-  // Çevrimiçi üyeler önce, ardından çevrimdışı üyeler
-  const allMembers = [];
-  for (const mem of state.members.values()) {
-    if (mem.id === state.selfId) continue;
-    allMembers.push({ name: mem.name, online: true });
-    seen.add(mem.id);
-  }
-  for (const rm of state.registeredMembers.values()) {
-    if (rm.id === state.selfId || seen.has(rm.id)) continue;
-    allMembers.push({ name: rm.name, online: Boolean(rm.online) });
-    seen.add(rm.id);
-  }
-  for (const item of allMembers) {
-    const nm = String(item.name || '').trim();
-    if (!nm) continue;
-    if (!query || nm.toLocaleLowerCase('tr-TR').includes(query)) {
-      candidates.push({ insertName: nm, sub: item.online ? 'Çevrimiçi' : 'Çevrimdışı' });
-    }
-    if (candidates.length >= 8) break;
-  }
-  state.mentionItems = candidates;
-  state.mentionActiveIdx = Math.min(state.mentionActiveIdx, Math.max(0, candidates.length - 1));
+  state.mentionItems = candidates.slice(0, 8);
+  state.mentionActiveIdx = Math.min(state.mentionActiveIdx, Math.max(0, state.mentionItems.length - 1));
   renderMentionPicker();
+}
+
+const RAIL_VOICE_SVG = `<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5" fill="currentColor"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/></svg>`;
+
+function appendRailVoiceBadge(wrap, serverId) {
+  const vc = state.serverVoiceCounts.get(serverId) || 0;
+  if (vc <= 0) return;
+  const vb = document.createElement('span');
+  vb.className = 'rail-voice-badge';
+  vb.title = `Ses kanalında ${vc} kişi var`;
+  vb.innerHTML = RAIL_VOICE_SVG;
+  wrap.appendChild(vb);
 }
 
 // ===================== FAR-LEFT CIRCULAR SERVER & DM RAIL =====================
@@ -1304,13 +1386,13 @@ function renderGroupRail() {
         md.className = 'rail-muted-dot';
         md.textContent = '×';
         wrap.appendChild(md);
-      } else if (unread.mentions > 0 || unread.count > 0) {
+      } else if (unread.count > 0) {
         const badge = document.createElement('span');
         badge.className = 'rail-badge';
-        const n = unread.mentions > 0 ? unread.mentions : unread.count;
-        badge.textContent = n > 99 ? '99+' : String(n);
+        badge.textContent = unread.count > 99 ? '99+' : String(unread.count);
         wrap.appendChild(badge);
       }
+      appendRailVoiceBadge(wrap, dm.id);
       els.dmRailList.appendChild(wrap);
     }
   }
@@ -1463,12 +1545,13 @@ function renderGroupRail() {
       md.textContent = '×';
       md.title = 'Bildirimler sessize alındı';
       wrap.appendChild(md);
-    } else if (unread.mentions > 0) {
+    } else if (unread.count > 0) {
       const badge = document.createElement('span');
       badge.className = 'rail-badge';
-      badge.textContent = unread.mentions > 99 ? '99+' : String(unread.mentions);
+      badge.textContent = unread.count > 99 ? '99+' : String(unread.count);
       wrap.appendChild(badge);
     }
+    appendRailVoiceBadge(wrap, srv.id);
     els.groupRailList.appendChild(wrap);
   }
 }
@@ -1484,6 +1567,7 @@ function switchToServer(serverId) {
   state.seenMsgIds.clear();
   state.oldestSeq = null;
   state.latestSeq = null;
+  state.resumeAfterSeq = null;
   state.hasMoreHistory = false;
   state.loadingOlderHistory = false;
   renderGroupRail();
@@ -1619,17 +1703,37 @@ function openMessageContextMenu(e, msg, highlightEl = null) {
   els.mCtxDelSep.classList.toggle('hidden', !canDel);
   els.mCtxDelete.classList.toggle('hidden', !canDel);
 
+  els.mCtxMenu.style.visibility = 'hidden';
   els.mCtxMenu.classList.remove('hidden');
-  replayCtxAnimation(els.mCtxMenu);
-  const menuW = 232;
-  const menuH = canDel ? 310 : 265;
+  const rect = els.mCtxMenu.getBoundingClientRect();
+  const menuW = Math.ceil(rect.width) || 232;
+  const menuH = Math.ceil(rect.height) || (canDel ? 340 : 290);
   const anchorRect = e.currentTarget?.getBoundingClientRect ? e.currentTarget.getBoundingClientRect() : null;
-  const rawX = e.clientX || (anchorRect ? anchorRect.left - menuW + 26 : 200);
-  const rawY = e.clientY || (anchorRect ? anchorRect.bottom + 4 : 200);
-  const x = Math.min(Math.max(8, rawX - (anchorRect && e.type === 'click' ? menuW - 28 : 0)), window.innerWidth - menuW - 8);
-  const y = Math.min(Math.max(8, rawY), window.innerHeight - menuH - 8);
-  els.mCtxMenu.style.left = `${x}px`;
-  els.mCtxMenu.style.top = `${y}px`;
+  const pad = 10;
+
+  let x;
+  if (e.type === 'click' && anchorRect) {
+    x = anchorRect.right - menuW;
+  } else {
+    x = e.clientX || (anchorRect ? anchorRect.left : 200);
+  }
+  x = Math.max(pad, Math.min(x, window.innerWidth - menuW - pad));
+
+  const preferredDownY = (e.type === 'click' && anchorRect)
+    ? (anchorRect.bottom + 6)
+    : (e.clientY || (anchorRect ? anchorRect.bottom + 6 : 200));
+  let y = preferredDownY;
+  if (y + menuH > window.innerHeight - pad) {
+    y = (e.type === 'click' && anchorRect)
+      ? (anchorRect.top - menuH - 6)
+      : ((e.clientY || window.innerHeight) - menuH - 4);
+  }
+  y = Math.max(pad, Math.min(y, window.innerHeight - menuH - pad));
+
+  els.mCtxMenu.style.left = `${Math.round(x)}px`;
+  els.mCtxMenu.style.top = `${Math.round(y)}px`;
+  els.mCtxMenu.style.visibility = '';
+  replayCtxAnimation(els.mCtxMenu);
 }
 
 function clearEditingMessage() {
@@ -2361,6 +2465,20 @@ async function initPcBackupFromDisk() {
   if (savedServerOrder.length === 0 && Array.isArray(cachedPcBackup.serverOrder) && cachedPcBackup.serverOrder.length > 0) {
     saveServerOrder(cachedPcBackup.serverOrder, false);
   }
+  if (cachedPcBackup.readState && typeof cachedPcBackup.readState === 'object') {
+    let changed = false;
+    for (const [k, v] of Object.entries(cachedPcBackup.readState)) {
+      const n = Number(v);
+      if (typeof k === 'string' && k.includes(':') && Number.isFinite(n) && n >= 0) {
+        const cur = Object.prototype.hasOwnProperty.call(readStateMap, k) ? Number(readStateMap[k]) : -1;
+        if (n > cur) {
+          readStateMap[k] = n;
+          changed = true;
+        }
+      }
+    }
+    if (changed) saveReadState(false);
+  }
   return cachedPcBackup;
 }
 
@@ -2467,6 +2585,7 @@ function savePcBackupNow() {
       lastTextChannelId: state.activeTextChannelId || prev.lastTextChannelId || null,
       serverOrder: savedServerOrder.length > 0 ? savedServerOrder : (prev.serverOrder || []),
       savedMessages: Array.isArray(state.savedMessages) && state.savedMessages.length > 0 ? state.savedMessages : (prev.savedMessages || []),
+      readState: { ...(prev.readState || {}), ...readStateMap },
       e2eeRoomKeys,
       servers: Array.from(nextMap.values()),
       removedServerIds: Array.from(removedSet).slice(-100),
@@ -4072,6 +4191,7 @@ function openWs() {
       serverId: state.groupId || '',
       textChannelId: state.activeTextChannelId || '',
       lastSeq: sameKey ? (state.latestSeq || 0) : 0,
+      readMap: readStateMap,
       muted: state.muted,
       deafened: state.deafened,
     });
@@ -4141,6 +4261,13 @@ function openWs() {
       if (msg.serverId === state.groupId) {
         state.voiceDurations = msg.voiceDurations && typeof msg.voiceDurations === 'object' ? msg.voiceDurations : {};
         renderChannels();
+      }
+    } else if (msg.type === 'server-voice-activity') {
+      if (msg.serverId) {
+        const cnt = Number(msg.voiceCount) || 0;
+        if (cnt > 0) state.serverVoiceCounts.set(msg.serverId, cnt);
+        else state.serverVoiceCounts.delete(msg.serverId);
+        renderGroupRail();
       }
     } else if (msg.type === 'music-bots-updated') {
       if (msg.serverId === state.groupId) {
@@ -4233,6 +4360,29 @@ function openWs() {
       state.channels = msg.channels || [];
       state.musicBots = Array.isArray(msg.musicBots) ? msg.musicBots : [];
       state.voiceDurations = msg.voiceDurations && typeof msg.voiceDurations === 'object' ? msg.voiceDurations : {};
+      if (msg.serverVoiceCounts && typeof msg.serverVoiceCounts === 'object') {
+        state.serverVoiceCounts.clear();
+        for (const [sid, cnt] of Object.entries(msg.serverVoiceCounts)) {
+          if (Number(cnt) > 0) state.serverVoiceCounts.set(sid, Number(cnt));
+        }
+      }
+      if (msg.initialUnreads && typeof msg.initialUnreads === 'object') {
+        let readInitChanged = false;
+        for (const [k, info] of Object.entries(msg.initialUnreads)) {
+          if (!info || typeof info !== 'object') continue;
+          const cnt = Number(info.count) || 0;
+          const latest = Number(info.latestSeq) || 0;
+          if (!Object.prototype.hasOwnProperty.call(readStateMap, k)) {
+            readStateMap[k] = latest;
+            readInitChanged = true;
+          }
+          if (cnt > 0) {
+            const prev = state.unreadByChannel.get(k);
+            state.unreadByChannel.set(k, { count: Math.max(cnt, prev?.count || 0), mentions: prev?.mentions || 0 });
+          }
+        }
+        if (readInitChanged) saveReadState(false);
+      }
       if (typeof msg.serverNow === 'number') state.serverClockOffsetMs = Math.round(msg.serverNow - Date.now());
       state.maxPeersPerChannel = msg.maxPeersPerChannel || 12;
 
@@ -4248,7 +4398,6 @@ function openWs() {
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
       if (Array.isArray(msg.savedMessages)) state.savedMessages = msg.savedMessages;
       clearReplyTarget();
-      clearChannelUnread(state.groupId, state.activeTextChannelId);
       renderTypingBar();
       els.pinnedPopover.classList.add('hidden');
 
@@ -4265,18 +4414,22 @@ function openWs() {
         for (const item of msg.missedMessages) {
           appendChat(item, true);
         }
+        if (state.windowFocused && !state.appHidden && !document.hidden) {
+          updateReadProgressFromViewport();
+        }
       } else {
         state.chatKey = nextChatKey;
         state.chatMessages = [];
         state.seenMsgIds.clear();
         state.oldestSeq = msg.oldestSeq ?? null;
         state.latestSeq = msg.latestSeq ?? null;
+        state.resumeAfterSeq = getLastReadSeq(state.groupId, state.activeTextChannelId);
         state.hasMoreHistory = Boolean(msg.hasMoreHistory);
         state.loadingOlderHistory = false;
         const initial = Array.isArray(msg.chatHistory) ? msg.chatHistory.slice() : [];
         await decryptMessageList(state.groupId, initial);
         state.chatMessages = initial;
-        renderChatHistory(Boolean(msg.jumpMessageId));
+        renderChatHistory(true);
       }
       await decryptMessageList(state.groupId, state.pinnedMessages);
       if (Array.isArray(state.savedMessages)) {
@@ -4285,7 +4438,6 @@ function openWs() {
 
       syncProfileUI(false);
       updateControlsUI();
-      clearChannelUnread(state.groupId, state.activeTextChannelId);
       renderTypingBar();
       renderAll();
       renderPinsUI();
@@ -4293,7 +4445,7 @@ function openWs() {
       if (msg.jumpMessageId) {
         focusMessageInChat(msg.jumpMessageId);
       } else if (!isSameChannelReconnect) {
-        scrollChatToBottom();
+        positionChatScrollAfterRender();
       }
       schedulePcBackupSave(true);
 
@@ -4326,20 +4478,20 @@ function openWs() {
       state.seenMsgIds.clear();
       state.oldestSeq = msg.oldestSeq ?? null;
       state.latestSeq = msg.latestSeq ?? null;
+      state.resumeAfterSeq = getLastReadSeq(state.groupId, state.activeTextChannelId);
       state.hasMoreHistory = Boolean(msg.hasMoreHistory);
       state.loadingOlderHistory = false;
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
       await decryptMessageList(state.groupId, state.chatMessages);
       await decryptMessageList(state.groupId, state.pinnedMessages);
       clearReplyTarget();
-      clearChannelUnread(state.groupId, state.activeTextChannelId);
       renderTypingBar();
       els.pinnedPopover.classList.add('hidden');
       renderTextChannels();
       renderPinsUI();
-      renderChatHistory(Boolean(msg.jumpMessageId));
+      renderChatHistory(true);
       if (msg.jumpMessageId) focusMessageInChat(msg.jumpMessageId);
-      else scrollChatToBottom();
+      else positionChatScrollAfterRender();
       schedulePcBackupSave();
     } else if (msg.type === 'invites-list' || msg.type === 'invite-created') {
       if (msg.type === 'invite-created' && msg.invite?.code) {
@@ -4657,12 +4809,29 @@ function openWs() {
           renderTypingBar();
         }
       }
+      const wasNearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 140;
       appendChat(msg, true);
       schedulePcBackupSave();
+      const focusedHere = state.windowFocused && !state.appHidden && !document.hidden;
+      if (typeof msg.seq === 'number' && (msg.from === state.selfId || (focusedHere && wasNearBottom))) {
+        markChannelRead(state.groupId, state.activeTextChannelId, msg.seq);
+        clearChannelUnread(state.groupId, state.activeTextChannelId);
+      } else if (msg.from !== state.selfId && focusedHere && !wasNearBottom) {
+        const key = `${state.groupId}:${state.activeTextChannelId}`;
+        const prev = state.unreadByChannel.get(key) || { count: 0, mentions: 0 };
+        prev.count += 1;
+        if (isMessageMentioningSelf(msg)) prev.mentions += 1;
+        state.unreadByChannel.set(key, prev);
+        renderGroupRail();
+        renderTextChannels();
+      }
       if (msg.from !== state.selfId && !state.mutedServers.has(state.groupId)) {
-        const focusedHere = state.windowFocused && !state.appHidden && !document.hidden;
         if (focusedHere) {
-          audioEngine.playSound(isMessageMentioningSelf(msg) ? 'mention' : 'chat');
+          if (isMessageMentioningSelf(msg)) {
+            audioEngine.playSound('mention');
+          } else if (audioEngine.settings.chatSounds) {
+            audioEngine.playSound('chat');
+          }
         }
       }
     } else if (msg.type === 'servers-list-updated') {
@@ -5650,6 +5819,7 @@ function buildChatRow(msg, isLive = false) {
   row.className = `chat-msg${isLive ? ' chat-msg-new' : ''}${msg.pinned ? ' chat-msg-pinned' : ''}${mentionedMe ? ' chat-msg-mentioned' : ''}`;
   if (msg.id) row.dataset.msgId = msg.id;
   if (msg.from) row.dataset.fromId = msg.from;
+  if (typeof msg.seq === 'number') row.dataset.seq = String(msg.seq);
   row.dataset.dayKey = getDayKey(msg.ts);
 
   // Discord-style Reply Header (curved spine + mini avatar + author + snippet)
@@ -5848,17 +6018,83 @@ function renderChatHistory(skipAutoScroll = false) {
   state.chatWindowStart = Math.max(0, deduped.length - MAX_CHAT_DOM);
   const frag = document.createDocumentFragment();
   let lastDayKey = null;
+  let unreadDividerInserted = false;
+  const resumeSeq = state.resumeAfterSeq;
   for (let i = state.chatWindowStart; i < deduped.length; i++) {
-    const dk = getDayKey(deduped[i].ts);
+    const item = deduped[i];
+    const dk = getDayKey(item.ts);
     if (dk !== lastDayKey) {
-      frag.appendChild(buildDayDivider(deduped[i].ts));
+      frag.appendChild(buildDayDivider(item.ts));
       lastDayKey = dk;
     }
-    frag.appendChild(buildChatRow(deduped[i], false));
+    if (!unreadDividerInserted && resumeSeq !== null && typeof item.seq === 'number' && item.seq > resumeSeq && item.from !== state.selfId) {
+      const uDiv = document.createElement('div');
+      uDiv.className = 'chat-unread-divider';
+      uDiv.innerHTML = '<span>YENİ MESAJLAR</span>';
+      frag.appendChild(uDiv);
+      unreadDividerInserted = true;
+    }
+    frag.appendChild(buildChatRow(item, false));
   }
   els.chatMsgs.appendChild(frag);
   updateHistoryTopMarker();
-  if (!skipAutoScroll) scrollChatToBottom();
+  if (!skipAutoScroll) positionChatScrollAfterRender();
+}
+
+let readProgressRaf = 0;
+function updateReadProgressFromViewport() {
+  if (!state.groupId || !state.activeTextChannelId) return;
+  if (state.appHidden || document.hidden || !state.windowFocused) return;
+  const el = els.chatMsgs;
+  if (!el || el.clientHeight <= 0) return;
+  const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+  if (nearBottom) {
+    markChannelRead(state.groupId, state.activeTextChannelId, state.latestSeq || 0);
+    clearChannelUnread(state.groupId, state.activeTextChannelId);
+    return;
+  }
+  const viewBottom = el.scrollTop + el.clientHeight + 24;
+  let maxVisibleSeq = -1;
+  const rows = el.querySelectorAll('.chat-msg[data-seq]');
+  for (const row of rows) {
+    if (row.offsetTop + Math.min(row.offsetHeight, 36) <= viewBottom) {
+      const s = Number(row.dataset.seq);
+      if (Number.isFinite(s) && s > maxVisibleSeq) maxVisibleSeq = s;
+    }
+  }
+  if (maxVisibleSeq >= 0) {
+    const prev = getLastReadSeq(state.groupId, state.activeTextChannelId);
+    if (prev === null || maxVisibleSeq > prev) {
+      markChannelRead(state.groupId, state.activeTextChannelId, maxVisibleSeq);
+      const remaining = state.chatMessages.filter(
+        (m) => typeof m.seq === 'number' && m.seq > maxVisibleSeq && m.from !== state.selfId
+      ).length;
+      const key = `${state.groupId}:${state.activeTextChannelId}`;
+      if (remaining === 0) {
+        clearChannelUnread(state.groupId, state.activeTextChannelId);
+      } else {
+        const cur = state.unreadByChannel.get(key) || { count: remaining, mentions: 0 };
+        cur.count = remaining;
+        state.unreadByChannel.set(key, cur);
+        renderGroupRail();
+        renderTextChannels();
+      }
+    }
+  }
+}
+
+function positionChatScrollAfterRender() {
+  const unreadDiv = els.chatMsgs.querySelector('.chat-unread-divider');
+  if (unreadDiv) {
+    els.chatMsgs.scrollTop = Math.max(0, unreadDiv.offsetTop - 52);
+    updateReadProgressFromViewport();
+  } else {
+    scrollChatToBottom();
+    if (state.groupId && state.activeTextChannelId) {
+      markChannelRead(state.groupId, state.activeTextChannelId, state.latestSeq || 0);
+      clearChannelUnread(state.groupId, state.activeTextChannelId);
+    }
+  }
 }
 
 function prependOlderMessages(olderList, hasMore, newOldestSeq) {
@@ -6131,7 +6367,7 @@ function syncSettingsUI() {
     const nm = s.desktopNotifyMode || 'mentions';
     els.setNotifyMode.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === nm));
   }
-  els.setChatSounds.checked = s.chatSounds !== false;
+  els.setChatSounds.checked = Boolean(s.chatSounds);
   els.setJoinMuted.checked = Boolean(s.joinMuted);
   if (isTauri) {
     if (els.rowGameActivity) {
@@ -6262,13 +6498,13 @@ async function initDesktop() {
       setAppHidden(!visible);
       if (visible) {
         state.windowFocused = true;
-        clearChannelUnread(state.groupId, state.activeTextChannelId);
+        updateReadProgressFromViewport();
       }
     });
     tauriListen('window-focus', (ev) => {
       state.windowFocused = Boolean(ev.payload);
       if (state.windowFocused) {
-        clearChannelUnread(state.groupId, state.activeTextChannelId);
+        updateReadProgressFromViewport();
       }
     });
     tauriListen('system-audio-frame', (ev) => {
@@ -6769,6 +7005,12 @@ function bindEvents() {
   els.chatMsgs.addEventListener('scroll', () => {
     if (els.chatMsgs.scrollTop < 60 && (state.chatWindowStart > 0 || state.hasMoreHistory) && !state.loadingOlderHistory) {
       requestOlderMessages();
+    }
+    if (!readProgressRaf) {
+      readProgressRaf = requestAnimationFrame(() => {
+        readProgressRaf = 0;
+        updateReadProgressFromViewport();
+      });
     }
   }, { passive: true });
 
@@ -7379,12 +7621,12 @@ function bindEvents() {
     syncVoiceDurationTimer();
     if (!document.hidden) {
       state.windowFocused = true;
-      clearChannelUnread(state.groupId, state.activeTextChannelId);
+      updateReadProgressFromViewport();
     }
   });
   window.addEventListener('focus', () => {
     state.windowFocused = true;
-    clearChannelUnread(state.groupId, state.activeTextChannelId);
+    updateReadProgressFromViewport();
   });
   window.addEventListener('blur', () => {
     state.windowFocused = false;

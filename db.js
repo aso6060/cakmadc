@@ -602,6 +602,8 @@ function createDatabase(options = {}) {
     deleteUserPollVotes: db.prepare('DELETE FROM poll_votes WHERE poll_id = ? AND user_id = ?'),
     closePoll: db.prepare('UPDATE polls SET closed = 1 WHERE id = ? AND server_id = ?'),
     hasOlderThan: db.prepare('SELECT 1 AS yes FROM messages WHERE server_id = ? AND channel_id = ? AND seq < ? LIMIT 1'),
+    getChannelMaxSeq: db.prepare('SELECT MAX(seq) AS max_seq FROM messages WHERE server_id = ? AND channel_id = ?'),
+    countUnreadAfterSeq: db.prepare('SELECT COUNT(*) AS c FROM messages WHERE server_id = ? AND channel_id = ? AND seq > ? AND user_id != ?'),
     setMessagePinned: db.prepare('UPDATE messages SET pinned = ?, pinned_at = ?, pinned_by = ? WHERE id = ? AND server_id = ?'),
 
     getMessageReactions: db.prepare(`
@@ -1363,6 +1365,35 @@ function createDatabase(options = {}) {
     return { ok: true, id: row.id, channelId: row.channel_id, wasPinned: Boolean(row.pinned) };
   }
 
+  function getUnreadCountsForUser(userId, readMap = {}) {
+    const out = {};
+    if (!userId) return out;
+    const srvs = stmts.getUserServers.all(userId);
+    const mapObj = readMap && typeof readMap === 'object' ? readMap : {};
+    const knownServers = new Set();
+    for (const k of Object.keys(mapObj)) {
+      const idx = k.indexOf(':');
+      if (idx > 0) knownServers.add(k.slice(0, idx));
+    }
+    for (const s of srvs) {
+      const chs = stmts.getChannelsByType.all(s.id, 'text');
+      const serverKnown = knownServers.has(s.id);
+      for (const ch of chs) {
+        const key = `${s.id}:${ch.id}`;
+        const latestSeq = Number(stmts.getChannelMaxSeq.get(s.id, ch.id)?.max_seq || 0);
+        const hasKey = Object.prototype.hasOwnProperty.call(mapObj, key);
+        const effectiveRead = hasKey ? Number(mapObj[key]) : (serverKnown ? 0 : NaN);
+        if (Number.isFinite(effectiveRead) && effectiveRead >= 0 && latestSeq > effectiveRead) {
+          const cnt = Number(stmts.countUnreadAfterSeq.get(s.id, ch.id, effectiveRead, userId)?.c || 0);
+          out[key] = { count: cnt, latestSeq };
+        } else {
+          out[key] = { count: 0, latestSeq };
+        }
+      }
+    }
+    return out;
+  }
+
   function getRecentMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, limit = 50) {
     const lim = Math.max(1, Math.min(100, Number(limit) || 50));
     const rows = stmts.getRecentMessages.all(serverId, channelId, lim);
@@ -1795,6 +1826,7 @@ function createDatabase(options = {}) {
     votePoll,
     closePoll,
     deleteMessage,
+    getUnreadCountsForUser,
     getRecentMessages,
     getOlderMessages,
     getMissedMessages,

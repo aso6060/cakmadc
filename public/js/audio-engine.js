@@ -18,7 +18,7 @@ export const DEFAULT_AUDIO_SETTINGS = {
   audioBitrate: 128,
   soundEffects: true,
   sfxVolume: 100,
-  chatSounds: true,
+  chatSounds: false,
   desktopNotifyMode: 'mentions',
   shareGameActivity: true,
   joinMuted: false,

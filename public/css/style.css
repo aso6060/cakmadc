@@ -1899,21 +1899,67 @@ body.app-hidden *::after {
 /* ===================== AŞAMA 1: BİLDİRİMLER, OKUNMAMIŞ ROZETİ, @ETİKET & YAZIYOR ===================== */
 .rail-badge {
   position: absolute;
-  right: 4px;
-  bottom: -2px;
-  min-width: 18px;
-  height: 18px;
+  right: 5px;
+  top: -3px;
+  min-width: 19px;
+  height: 19px;
   padding: 0 5px;
   border-radius: 999px;
   background: #f23f42;
   color: #fff;
+  font-size: 10.5px;
+  font-weight: 800;
+  line-height: 15px;
+  text-align: center;
+  border: 2px solid #ffffff;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  z-index: 4;
+}
+.rail-voice-badge {
+  position: absolute;
+  right: 5px;
+  bottom: -2px;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  background: #22c55e;
+  color: #09140d;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border: 2px solid var(--bg-rail, #10121a);
+  box-shadow: 0 2px 6px rgba(0, 0, 0, 0.45);
+  pointer-events: none;
+  z-index: 4;
+}
+.msg-ctx-menu {
+  max-height: calc(100vh - 20px);
+  overflow-y: auto;
+}
+.chat-unread-divider {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 12px 0 8px;
+  color: #f87171;
   font-size: 11px;
   font-weight: 800;
-  line-height: 18px;
-  text-align: center;
-  box-shadow: 0 0 0 2.5px var(--bg-rail, #10121a);
-  pointer-events: none;
-  z-index: 3;
+  letter-spacing: 0.04em;
+  user-select: none;
+}
+.chat-unread-divider::before,
+.chat-unread-divider::after {
+  content: '';
+  flex: 1;
+  height: 1.5px;
+  background: rgba(242, 63, 66, 0.55);
+}
+.chat-unread-divider span {
+  padding: 2px 10px;
+  border-radius: 999px;
+  background: rgba(242, 63, 66, 0.16);
+  border: 1px solid rgba(242, 63, 66, 0.45);
 }
 .rail-item-wrap.has-unread .rail-pill {
   height: 10px;

@@ -333,6 +333,35 @@ function createSeseGelServer(options = {}) {
     }
   }
 
+  function countServerVoiceTotal(serverId) {
+    if (!serverId) return 0;
+    let total = 0;
+    for (const conn of liveUsers.values()) {
+      if (conn.voiceServerId === serverId && conn.voiceChannelId) total++;
+    }
+    return total;
+  }
+
+  function getUserServersVoiceCounts(userId) {
+    const out = {};
+    if (!userId) return out;
+    for (const s of store.getUserServers(userId)) {
+      const cnt = countServerVoiceTotal(s.id);
+      if (cnt > 0) out[s.id] = cnt;
+    }
+    return out;
+  }
+
+  function broadcastServerVoiceActivity(serverId) {
+    if (!serverId) return;
+    const voiceCount = countServerVoiceTotal(serverId);
+    const payload = JSON.stringify({ type: 'server-voice-activity', serverId, voiceCount });
+    for (const m of store.getServerMembers(serverId)) {
+      const conn = liveUsers.get(m.id);
+      if (conn && conn.ws.readyState === 1) conn.ws.send(payload);
+    }
+  }
+
   function countVoiceHumans(serverId, channelId) {
     if (!serverId || !channelId) return 0;
     let count = 0;
@@ -417,6 +446,7 @@ function createSeseGelServer(options = {}) {
     );
     const remCount = countVoiceHumans(prevSrv, prevCh);
     syncVoiceChannelDuration(prevSrv, prevCh, remCount);
+    broadcastServerVoiceActivity(prevSrv);
     music.onVoiceChannelMembersChanged(prevSrv, prevCh, remCount, broadcastMusicRoom);
     return true;
   }
@@ -627,7 +657,7 @@ function createSeseGelServer(options = {}) {
       }
     };
 
-    const enterServerRoom = (serverId, requestedTextChId = null, lastSeq = 0, muted = null, deafened = null, jumpMessageId = null) => {
+    const enterServerRoom = (serverId, requestedTextChId = null, lastSeq = 0, muted = null, deafened = null, jumpMessageId = null, initialUnreads = null) => {
       if (!selfUser || !selfConn) return false;
       const userServers = store.getUserServers(selfUser.id);
       const targetSrvMeta = userServers.find((s) => s.id === serverId);
@@ -716,6 +746,8 @@ function createSeseGelServer(options = {}) {
         },
         musicBots: music.getServerBots(serverId),
         voiceDurations: getServerVoiceDurations(serverId),
+        serverVoiceCounts: getUserServersVoiceCounts(selfUser.id),
+        initialUnreads: initialUnreads || undefined,
         serverNow: Date.now(),
         maxPeersPerChannel: MAX_PEERS_PER_CHANNEL,
       });
@@ -846,7 +878,8 @@ function createSeseGelServer(options = {}) {
 
         const reqTextCh = pickId === reqSrvId ? sanitizeId(data.textChannelId) : null;
         const reqLastSeq = pickId === reqSrvId ? Number(data.lastSeq) || 0 : 0;
-        enterServerRoom(pickId, reqTextCh, reqLastSeq, data.muted, data.deafened);
+        const initialUnreads = store.getUnreadCountsForUser(user.id, data.readMap);
+        enterServerRoom(pickId, reqTextCh, reqLastSeq, data.muted, data.deafened, null, initialUnreads);
         return;
       }
 
@@ -1233,6 +1266,7 @@ function createSeseGelServer(options = {}) {
         }
         const curCnt = countVoiceHumans(targetSid, target.id);
         syncVoiceChannelDuration(targetSid, target.id, curCnt);
+        broadcastServerVoiceActivity(targetSid);
         music.onVoiceChannelMembersChanged(targetSid, target.id, curCnt, broadcastMusicRoom);
         sendJson(ws, { type: 'music-state', ...music.getRoomSnapshot(targetSid, target.id) });
         return;
@@ -1595,6 +1629,7 @@ function createSeseGelServer(options = {}) {
                   channelId: chId,
                   channelName: chMeta?.name || chId,
                   messageId: saved.id,
+                  seq: saved.seq,
                   from: selfUser.id,
                   authorName: selfUser.name,
                   text: isE2eePayload ? (text.length <= 650 ? text : '') : text.slice(0, 180),
