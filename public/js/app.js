@@ -2405,9 +2405,9 @@ function savePcBackupNow() {
       }
     }
 
-    // Merge authoritative servers from backend
+    // Merge authoritative servers from backend (exclude 1-on-1 DMs from regular server restore list)
     for (const s of state.servers || []) {
-      if (!s?.id) continue;
+      if (!s?.id || s.isDm) continue;
       const old = prevMap.get(s.id) || {};
       const isCurrent = s.id === state.groupId;
       const currentMembers = isCurrent && state.registeredMembers.size > 0
@@ -3965,9 +3965,12 @@ function setAppHidden(hidden) {
   state.appHidden = next;
   document.body.classList.toggle('app-hidden', next);
   restartWsPingTimer();
+  syncVoiceDurationTimer();
   if (next) {
     stopResourcePolling();
     stopVidPrev();
+    closeSearchPopover();
+    closeMentionPicker();
     if (!state.activeChannelId) {
       audioEngine.suspendIfIdle(0);
     }

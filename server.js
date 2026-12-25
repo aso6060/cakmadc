@@ -1464,6 +1464,9 @@ function createSeseGelServer(options = {}) {
             conn.viewTextChannelId = null;
           }
         }
+        for (const k of Array.from(voiceChannelStartedAt.keys())) {
+          if (k.startsWith(`${targetSid}:`)) voiceChannelStartedAt.delete(k);
+        }
         music.cleanupServer(targetSid);
         store.deleteServer(targetSid);
 
