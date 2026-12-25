@@ -20,6 +20,7 @@ export const DEFAULT_AUDIO_SETTINGS = {
   sfxVolume: 100,
   chatSounds: true,
   desktopNotifyMode: 'mentions',
+  shareGameActivity: true,
   joinMuted: false,
   closeToTray: true,
   keybinds: {

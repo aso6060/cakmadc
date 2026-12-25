@@ -79,6 +79,7 @@ function serializeMember(m) {
     speaking: m.speaking,
     camStreamId: m.camStreamId || null,
     screenStreamId: m.screenStreamId || null,
+    activity: m.activity || null,
     joinedAt: m.joinedAt,
   };
 }
@@ -166,6 +167,7 @@ function createSeseGelServer(options = {}) {
       speaking: inThisVoice ? conn.speaking : false,
       camStreamId: inThisVoice ? conn.camStreamId : null,
       screenStreamId: inThisVoice ? conn.screenStreamId : null,
+      activity: conn.activity || null,
       joinedAt: conn.connectedAt,
     });
   }
@@ -193,6 +195,7 @@ function createSeseGelServer(options = {}) {
         speaking: inThisVoice ? conn.speaking : false,
         camStreamId: inThisVoice ? conn.camStreamId : null,
         screenStreamId: inThisVoice ? conn.screenStreamId : null,
+        activity: conn.activity || null,
         joinedAt: m.joined_at,
       }));
     }
@@ -220,6 +223,7 @@ function createSeseGelServer(options = {}) {
         speaking: inThisVoice ? conn.speaking : false,
         camStreamId: inThisVoice ? (conn.camStreamId || null) : null,
         screenStreamId: inThisVoice ? (conn.screenStreamId || null) : null,
+        activity: conn ? (conn.activity || null) : null,
         joinedAt: m.joined_at,
         lastSeenAt: m.last_seen_at || m.joined_at,
       };
@@ -622,6 +626,8 @@ function createSeseGelServer(options = {}) {
         serverName: targetSrvMeta.name,
         serverIcon: targetSrvMeta.icon,
         isOwner: targetSrvMeta.isOwner,
+        isDm: Boolean(targetSrvMeta.isDm),
+        dmPeerId: targetSrvMeta.dmPeerId || null,
         role: targetSrvMeta.roleName,
         textChannels,
         activeTextChannelId: activeTextCh.id,
@@ -878,6 +884,26 @@ function createSeseGelServer(options = {}) {
             });
           }
         }
+        return;
+      }
+
+      if (data.type === 'open-dm') {
+        const targetUid = sanitizeId(data.targetUserId);
+        if (!targetUid || targetUid === selfUser.id) return;
+        const dmRes = store.getOrCreateDm(selfUser.id, targetUid);
+        if (!dmRes.ok) {
+          sendJson(ws, { type: 'error', message: dmRes.error || 'Özel sohbet açılamadı.' });
+          return;
+        }
+        // Karşı kullanıcı çevrimiçiyse DM listesini hemen güncelle
+        const peerConn = liveUsers.get(targetUid);
+        if (peerConn && peerConn.ws.readyState === 1) {
+          sendJson(peerConn.ws, {
+            type: 'servers-list-updated',
+            servers: store.getUserServers(targetUid),
+          });
+        }
+        enterServerRoom(dmRes.serverId, 'genel', 0, null, null);
         return;
       }
 
@@ -1199,6 +1225,19 @@ function createSeseGelServer(options = {}) {
         if (typeof data.speaking === 'boolean') selfConn.speaking = data.speaking;
         if ('camStreamId' in data) selfConn.camStreamId = data.camStreamId || null;
         if ('screenStreamId' in data) selfConn.screenStreamId = data.screenStreamId || null;
+        let activityChanged = false;
+        if ('activity' in data) {
+          const nextAct = data.activity && typeof data.activity.name === 'string' && data.activity.name.trim()
+            ? {
+                name: data.activity.name.trim().slice(0, 48),
+                startedAt: Number(data.activity.startedAt) || Date.now(),
+              }
+            : null;
+          const prevName = selfConn.activity?.name || '';
+          const nextName = nextAct?.name || '';
+          if (prevName !== nextName) activityChanged = true;
+          selfConn.activity = nextAct;
+        }
 
         const notified = new Set();
         if (selfConn.voiceServerId) {
@@ -1208,6 +1247,13 @@ function createSeseGelServer(options = {}) {
         if (selfConn.viewServerId && !notified.has(selfConn.viewServerId)) {
           notified.add(selfConn.viewServerId);
           broadcastRoom(selfConn.viewServerId, { type: 'member-state', serverId: selfConn.viewServerId, member: serializeConnForServer(selfConn, selfConn.viewServerId) }, selfUser.id);
+        }
+        if (activityChanged) {
+          for (const s of store.getUserServers(selfUser.id)) {
+            if (notified.has(s.id)) continue;
+            notified.add(s.id);
+            broadcastRoom(s.id, { type: 'member-state', serverId: s.id, member: serializeConnForServer(selfConn, s.id) }, selfUser.id);
+          }
         }
         if (profileChanged) {
           for (const srv of store.getUserServers(selfUser.id)) {
@@ -1499,6 +1545,47 @@ function createSeseGelServer(options = {}) {
         } catch {
           sendJson(ws, { type: 'error', message: 'Mesaj veritabanına kaydedilemedi.' });
         }
+      } else if (data.type === 'reorder-channels') {
+        const perm = store.hasServerPerm(currentServerId, selfUser.id, PERM_MANAGE_CHANNELS);
+        if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
+        const chType = data.channelType === 'text' ? 'text' : 'voice';
+        const ordered = Array.isArray(data.orderedIds) ? data.orderedIds.map((id) => sanitizeId(id)).filter(Boolean) : [];
+        if (ordered.length > 0) {
+          const updated = store.reorderChannels(currentServerId, chType, ordered);
+          broadcastRoom(currentServerId, {
+            type: 'channels-updated',
+            serverId: currentServerId,
+            channels: updated.voiceChannels,
+            textChannels: updated.textChannels,
+          });
+        }
+      } else if (data.type === 'edit-message') {
+        if (!checkRateLimit(`edit:${selfUser.id}`, 15, 10_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı düzenleme yapıyorsun.' });
+          return;
+        }
+        const messageId = sanitizeId(data.messageId);
+        const newText = typeof data.text === 'string' ? data.text.trim().slice(0, 8000) : '';
+        if (!messageId || !newText) return;
+        const res = store.editMessage(currentServerId, messageId, selfUser.id, newText);
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Mesaj düzenlenemedi.' });
+          return;
+        }
+        broadcastRoom(
+          currentServerId,
+          {
+            type: 'message-edited',
+            serverId: currentServerId,
+            channelId: res.channelId,
+            messageId: res.messageId,
+            text: res.text,
+            editedAt: res.editedAt,
+            pinnedMessages: res.wasPinned ? store.getPinnedMessages(currentServerId, res.channelId) : null,
+          },
+          null,
+          true
+        );
       } else if (data.type === 'typing') {
         if (!checkRateLimit(`typ:${selfUser.id}`, 25, 10_000)) return;
         const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';

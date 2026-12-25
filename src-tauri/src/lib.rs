@@ -460,6 +460,110 @@ mod win_native {
         }
     }
 
+    pub fn detect_running_game() -> Option<String> {
+        let games: &[(&str, &str)] = &[
+            ("valorant-win64-shipping.exe", "VALORANT"),
+            ("cs2.exe", "Counter-Strike 2"),
+            ("league of legends.exe", "League of Legends"),
+            ("gta5.exe", "Grand Theft Auto V"),
+            ("gta5_enhanced.exe", "Grand Theft Auto V"),
+            ("fivem_gtaprocess.exe", "FiveM"),
+            ("rdr2.exe", "Red Dead Redemption 2"),
+            ("minecraft.windows.exe", "Minecraft"),
+            ("fortniteclient-win64-shipping.exe", "Fortnite"),
+            ("r5apex.exe", "Apex Legends"),
+            ("rainbowsix.exe", "Rainbow Six Siege"),
+            ("rainbowsix_vulkan.exe", "Rainbow Six Siege"),
+            ("eldenring.exe", "Elden Ring"),
+            ("rustclient.exe", "Rust"),
+            ("dota2.exe", "Dota 2"),
+            ("overwatch.exe", "Overwatch 2"),
+            ("rocketleague.exe", "Rocket League"),
+            ("deadlock.exe", "Deadlock"),
+            ("project8.exe", "Deadlock"),
+            ("tslgame.exe", "PUBG"),
+            ("cyberpunk2077.exe", "Cyberpunk 2077"),
+            ("witcher3.exe", "The Witcher 3"),
+            ("bg3.exe", "Baldur's Gate 3"),
+            ("bg3_dx11.exe", "Baldur's Gate 3"),
+            ("lethal company.exe", "Lethal Company"),
+            ("phasmophobia.exe", "Phasmophobia"),
+            ("eurotrucks2.exe", "Euro Truck Simulator 2"),
+            ("amtrucks.exe", "American Truck Simulator"),
+            ("fc26.exe", "EA SPORTS FC 26"),
+            ("fc25.exe", "EA SPORTS FC 25"),
+            ("fc24.exe", "EA SPORTS FC 24"),
+            ("stardew valley.exe", "Stardew Valley"),
+            ("terraria.exe", "Terraria"),
+            ("bannerlord.exe", "Mount & Blade II: Bannerlord"),
+            ("mb_warband.exe", "Mount & Blade: Warband"),
+            ("left4dead2.exe", "Left 4 Dead 2"),
+            ("gmod.exe", "Garry's Mod"),
+            ("hl2.exe", "Half-Life 2"),
+            ("palworld-win64-shipping.exe", "Palworld"),
+            ("helldivers2.exe", "Helldivers 2"),
+            ("marvel-win64-shipping.exe", "Marvel Rivals"),
+            ("monsterhunterwilds.exe", "Monster Hunter Wilds"),
+            ("repo.exe", "R.E.P.O."),
+            ("schedule i.exe", "Schedule I"),
+            ("among us.exe", "Among Us"),
+            ("robloxplayerbeta.exe", "Roblox"),
+            ("knightonLine.exe", "Knight Online"),
+            ("knightonline.exe", "Knight Online"),
+            ("metin2client.exe", "Metin2"),
+            ("hoi4.exe", "Hearts of Iron IV"),
+            ("eu4.exe", "Europa Universalis IV"),
+            ("ck3.exe", "Crusader Kings III"),
+            ("civilizationvi.exe", "Civilization VI"),
+            ("civilizationvii.exe", "Civilization VII"),
+            ("bf2042.exe", "Battlefield 2042"),
+            ("bf1.exe", "Battlefield 1"),
+            ("cod.exe", "Call of Duty"),
+            ("destiny2.exe", "Destiny 2"),
+            ("warframe.x64.exe", "Warframe"),
+            ("pathofexile.exe", "Path of Exile"),
+            ("pathofexilesteam.exe", "Path of Exile"),
+            ("pathofexile2.exe", "Path of Exile 2"),
+            ("diablo iv.exe", "Diablo IV"),
+            ("wow.exe", "World of Warcraft"),
+            ("seaofthieves.exe", "Sea of Thieves"),
+            ("valheim.exe", "Valheim"),
+            ("theforest.exe", "The Forest"),
+            ("sonsoftheforest.exe", "Sons of the Forest"),
+            ("deadbydaylight-win64-shipping.exe", "Dead by Daylight"),
+            ("subnautica.exe", "Subnautica"),
+            ("hades2.exe", "Hades II"),
+            ("hollow_knight.exe", "Hollow Knight"),
+            ("silksong.exe", "Hollow Knight: Silksong"),
+        ];
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap == 0 {
+                return None;
+            }
+            let mut pe: ProcessEntry32W = zeroed();
+            pe.dw_size = size_of::<ProcessEntry32W>() as u32;
+            let mut found: Option<String> = None;
+            if Process32FirstW(snap, &mut pe) != 0 {
+                loop {
+                    let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                    let name_lower = String::from_utf16_lossy(&pe.sz_exe_file[..end]).to_ascii_lowercase();
+                    for (exe, title) in games {
+                        if name_lower == *exe {
+                            found = Some((*title).to_string());
+                            break;
+                        }
+                    }
+                    if found.is_some() || Process32NextW(snap, &mut pe) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+            found
+        }
+    }
+
     pub fn trim_working_set() {
         unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
     }
@@ -839,6 +943,7 @@ mod win_native {
         Err("WASAPI sadece Windows üzerinde desteklenir".into())
     }
     pub fn register_custom_protocols() {}
+    pub fn detect_running_game() -> Option<String> { None }
     pub fn trim_working_set() {}
     pub fn trim_tree_working_sets() {}
     pub fn collect_snapshot(_prev: &mut HashMap<u32, (u64, Instant)>) -> ResourceSnapshot {
@@ -954,6 +1059,18 @@ fn win_hide_to_tray(app: AppHandle, window: tauri::WebviewWindow, pref: State<'_
 #[tauri::command]
 fn bring_window_to_front(app: AppHandle) {
     bring_to_front(&app);
+}
+
+#[tauri::command]
+fn detect_running_game() -> Option<String> {
+    #[cfg(windows)]
+    {
+        win_native::detect_running_game()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 #[tauri::command]
@@ -1565,6 +1682,7 @@ pub fn run() {
             win_hide_to_tray,
             bring_window_to_front,
             flash_taskbar,
+            detect_running_game,
             show_native_notification,
             set_close_to_tray,
             get_resource_usage,

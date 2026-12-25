@@ -304,6 +304,18 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 7,
+    name: 'message_editing_and_direct_messages',
+    up(db) {
+      const mCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+      if (!mCols.has('edited_at')) db.exec('ALTER TABLE messages ADD COLUMN edited_at INTEGER;');
+      const sCols = new Set(db.prepare('PRAGMA table_info(servers)').all().map((c) => c.name));
+      if (!sCols.has('is_dm')) db.exec('ALTER TABLE servers ADD COLUMN is_dm INTEGER NOT NULL DEFAULT 0;');
+      if (!sCols.has('dm_key')) db.exec('ALTER TABLE servers ADD COLUMN dm_key TEXT;');
+      db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_dm_key ON servers(dm_key) WHERE dm_key IS NOT NULL;');
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
@@ -384,8 +396,12 @@ function createDatabase(options = {}) {
     touchSession: db.prepare('UPDATE sessions SET last_used_at = ? WHERE token_hash = ?'),
     revokeSession: db.prepare('UPDATE sessions SET revoked = 1 WHERE token_hash = ?'),
 
-    getServer: db.prepare('SELECT id, name, icon, owner_id, invite_code, created_at FROM servers WHERE id = ?'),
+    getServer: db.prepare('SELECT id, name, icon, owner_id, invite_code, created_at, is_dm, dm_key FROM servers WHERE id = ?'),
+    getServerByDmKey: db.prepare('SELECT id, name, icon, owner_id, invite_code, created_at, is_dm, dm_key FROM servers WHERE dm_key = ?'),
     insertServer: db.prepare('INSERT INTO servers (id, name, icon, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?, ?)'),
+    insertDmServer: db.prepare('INSERT INTO servers (id, name, icon, owner_id, invite_code, created_at, is_dm, dm_key) VALUES (?, ?, ?, ?, ?, ?, 1, ?)'),
+    updateChannelPos: db.prepare('UPDATE channels SET position = ? WHERE server_id = ? AND id = ? AND type = ?'),
+    editMessageText: db.prepare('UPDATE messages SET text = ?, edited_at = ? WHERE id = ? AND server_id = ?'),
     updateServerMeta: db.prepare('UPDATE servers SET name = ?, icon = ? WHERE id = ?'),
     deleteServer: db.prepare('DELETE FROM servers WHERE id = ?'),
 
@@ -399,7 +415,7 @@ function createDatabase(options = {}) {
     insertMembership: db.prepare('INSERT OR IGNORE INTO memberships (server_id, user_id, role_id, joined_at) VALUES (?, ?, ?, ?)'),
     deleteMembership: db.prepare('DELETE FROM memberships WHERE server_id = ? AND user_id = ?'),
     getUserServers: db.prepare(`
-      SELECT s.id, s.name, s.icon, s.owner_id, s.created_at,
+      SELECT s.id, s.name, s.icon, s.owner_id, s.created_at, s.is_dm, s.dm_key,
              m.role_id, m.joined_at, r.name AS role_name, r.permissions
       FROM memberships m
       JOIN servers s ON s.id = m.server_id
@@ -459,7 +475,7 @@ function createDatabase(options = {}) {
     getMessageById: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url, a.disk_path AS att_disk_path,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -475,7 +491,7 @@ function createDatabase(options = {}) {
     getRecentMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -492,7 +508,7 @@ function createDatabase(options = {}) {
     getOlderMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -509,7 +525,7 @@ function createDatabase(options = {}) {
     getMissedMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -526,7 +542,7 @@ function createDatabase(options = {}) {
     getMessagesFromSeq: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -543,7 +559,7 @@ function createDatabase(options = {}) {
     getMessagesUpToSeq: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -560,7 +576,7 @@ function createDatabase(options = {}) {
     getPinnedMessages: db.prepare(`
       SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
              COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
-             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
+             m.text, m.created_at, m.edited_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by, m.forwarded_meta,
              a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
              rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name,
              COALESCE(NULLIF(ru.avatar, ''), rm.author_avatar, '') AS r_author_avatar,
@@ -754,6 +770,7 @@ function createDatabase(options = {}) {
       avatar: r.author_avatar || '',
       text: r.text || '',
       ts: r.created_at,
+      editedAt: r.edited_at || null,
       pinned: Boolean(r.pinned),
       pinnedAt: r.pinned_at || null,
       pinnedBy: r.pinned_by || null,
@@ -867,17 +884,106 @@ function createDatabase(options = {}) {
   }
 
   function getUserServers(userId) {
-    return stmts.getUserServers.all(userId).map((r) => ({
-      id: r.id,
-      name: r.name,
-      icon: r.icon || '',
-      ownerId: r.owner_id,
-      isOwner: r.owner_id === userId,
-      roleName: r.role_name,
-      permissions: r.permissions,
-      joinedAt: r.joined_at,
-      textChannels: stmts.getChannelsByType.all(r.id, 'text').map((c) => ({ id: c.id, name: c.name })),
-    }));
+    return stmts.getUserServers.all(userId).map((r) => {
+      const isDm = Boolean(r.is_dm);
+      let name = r.name;
+      let icon = r.icon || '';
+      let dmPeerId = null;
+      if (isDm) {
+        const mems = stmts.getServerMembers.all(r.id);
+        const peer = mems.find((m) => m.id !== userId) || mems[0];
+        if (peer) {
+          name = peer.name || 'Özel Sohbet';
+          icon = peer.avatar || '';
+          dmPeerId = peer.id;
+        }
+      }
+      return {
+        id: r.id,
+        name,
+        icon,
+        ownerId: r.owner_id,
+        isOwner: !isDm && r.owner_id === userId,
+        isDm,
+        dmPeerId,
+        roleName: isDm ? 'DM' : r.role_name,
+        permissions: r.permissions,
+        joinedAt: r.joined_at,
+        textChannels: stmts.getChannelsByType.all(r.id, 'text').map((c) => ({ id: c.id, name: c.name })),
+      };
+    });
+  }
+
+  function getOrCreateDm(userIdA, userIdB) {
+    if (!userIdA || !userIdB || userIdA === userIdB) {
+      return { ok: false, error: 'Kendinle özel sohbet açamazsın.' };
+    }
+    const uA = stmts.getUser.get(userIdA);
+    const uB = stmts.getUser.get(userIdB);
+    if (!uA || !uB) return { ok: false, error: 'Kullanıcı bulunamadı.' };
+    const dmKey = 'dm:' + [userIdA, userIdB].sort().join(':');
+    const existing = stmts.getServerByDmKey.get(dmKey);
+    if (existing) {
+      const now = Date.now();
+      stmts.insertMembership.run(existing.id, userIdA, `${existing.id}:member`, now);
+      stmts.insertMembership.run(existing.id, userIdB, `${existing.id}:member`, now);
+      return { ok: true, serverId: existing.id, created: false, peer: uB };
+    }
+    const now = Date.now();
+    const serverId = 'dm_' + crypto.randomBytes(6).toString('hex');
+    db.exec('BEGIN');
+    try {
+      stmts.insertDmServer.run(serverId, 'Özel Sohbet', '', userIdA, '', now, dmKey);
+      stmts.insertRole.run(`${serverId}:member`, serverId, 'DM', PERM_MEMBER_DEFAULT, 50);
+      stmts.insertChannel.run(serverId, DEFAULT_TEXT_CHANNEL, 'sohbet', 'text', 1, PERM_VIEW_HISTORY, 0);
+      stmts.insertChannel.run(serverId, 'sesli-arama', 'Sesli Arama', 'voice', 1, PERM_VIEW_HISTORY, 1);
+      stmts.insertMembership.run(serverId, userIdA, `${serverId}:member`, now);
+      stmts.insertMembership.run(serverId, userIdB, `${serverId}:member`, now);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return { ok: true, serverId, created: true, peer: uB };
+  }
+
+  function reorderChannels(serverId, type, orderedIds) {
+    if (!serverId || !Array.isArray(orderedIds) || orderedIds.length === 0) return getServerChannels(serverId);
+    const chType = type === 'text' ? 'text' : 'voice';
+    db.exec('BEGIN');
+    try {
+      orderedIds.slice(0, 40).forEach((cid, idx) => {
+        if (typeof cid === 'string' && cid.trim()) {
+          stmts.updateChannelPos.run(idx, serverId, cid.trim(), chType);
+        }
+      });
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    return getServerChannels(serverId);
+  }
+
+  function editMessage(serverId, messageId, requesterId, newText) {
+    if (!serverId || !messageId || !requesterId) return { ok: false, error: 'Geçersiz mesaj.' };
+    const mem = stmts.getMembership.get(serverId, requesterId);
+    if (!mem) return { ok: false, error: 'Bu sunucuda yetkin yok.' };
+    const row = stmts.getMessageById.get(messageId);
+    if (!row || row.server_id !== serverId) return { ok: false, error: 'Mesaj bulunamadı.' };
+    if (row.user_id !== requesterId) return { ok: false, error: 'Sadece kendi mesajlarını düzenleyebilirsin.' };
+    const clean = typeof newText === 'string' ? newText.trim().slice(0, 8000) : '';
+    if (!clean) return { ok: false, error: 'Mesaj boş olamaz.' };
+    const editedAt = Date.now();
+    stmts.editMessageText.run(clean, editedAt, messageId, serverId);
+    return {
+      ok: true,
+      messageId,
+      channelId: row.channel_id,
+      text: clean,
+      editedAt,
+      wasPinned: Boolean(row.pinned),
+    };
   }
 
   function getServerChannels(serverId) {
@@ -1637,6 +1743,9 @@ function createDatabase(options = {}) {
     hasServerPerm,
     createChannel,
     deleteChannel,
+    reorderChannels,
+    getOrCreateDm,
+    editMessage,
     updateServerMeta,
     kickMember,
     leaveServer,

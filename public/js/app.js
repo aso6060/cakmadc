@@ -425,6 +425,9 @@ const state = {
   serverName: 'ÇakmaDC Sunucusu',
   serverIcon: '',
   isOwner: false,
+  isDm: false,
+  editingMessage: null, // { id, origText }
+  currentActivity: null, // { name, startedAt }
   textChannels: [],
   activeTextChannelId: null,
   channels: [],
@@ -500,7 +503,7 @@ const els = {
   ctxMenu: $('user-ctx-menu'), ctxAv: $('ctx-avatar'), ctxName: $('ctx-name'),
   ctxVolVal: $('ctx-vol-val'), ctxVolSlider: $('ctx-vol-slider'),
   ctxMuteBtn: $('ctx-mute-btn'), ctxResetBtn: $('ctx-reset-btn'), ctxBoostBtn: $('ctx-boost-btn'),
-  ctxWatchBtn: $('ctx-watch-btn'), ctxKickBtn: $('ctx-kick-btn'),
+  ctxDmBtn: $('ctx-dm-btn'), ctxWatchBtn: $('ctx-watch-btn'), ctxKickBtn: $('ctx-kick-btn'),
   gCtxMenu: $('group-ctx-menu'), gCtxCopy: $('gctx-copy-btn'), gCtxMute: $('gctx-mute-btn'), gCtxIcon: $('gctx-icon-btn'),
   gCtxRemove: $('gctx-remove-btn'), gCtxIconIn: $('gctx-icon-input'),
   sCtxMenu: $('stream-ctx-menu'), sCtxTitle: $('sctx-title'), sCtxVolVal: $('sctx-vol-val'),
@@ -508,7 +511,7 @@ const els = {
   sCtxResetBtn: $('sctx-reset-btn'), sCtxBoostBtn: $('sctx-boost-btn'),
   sCtxFsBtn: $('sctx-fullscreen-btn'), sCtxLeaveBtn: $('sctx-leave-btn'),
   mCtxMenu: $('msg-ctx-menu'), mCtxQuickReacts: $('msg-ctx-quick-reacts'), mCtxReactMore: $('m-ctx-react-more'),
-  mCtxReply: $('m-ctx-reply'), mCtxForward: $('m-ctx-forward'), mCtxPin: $('m-ctx-pin'), mCtxPinLabel: $('m-ctx-pin-label'),
+  mCtxEdit: $('m-ctx-edit'), mCtxReply: $('m-ctx-reply'), mCtxForward: $('m-ctx-forward'), mCtxPin: $('m-ctx-pin'), mCtxPinLabel: $('m-ctx-pin-label'),
   mCtxSave: $('m-ctx-save'), mCtxSaveLabel: $('m-ctx-save-label'),
   mCtxCopy: $('m-ctx-copy'), mCtxDelSep: $('m-ctx-del-sep'), mCtxDelete: $('m-ctx-delete'),
   chatPlusMenu: $('chat-plus-menu'), chatPlusUpload: $('chat-plus-upload'), chatPlusPoll: $('chat-plus-poll'),
@@ -519,6 +522,10 @@ const els = {
   pollMultiCheck: $('poll-multi-check'), pollDurationSelect: $('poll-duration-select'), cancelPollBtn: $('cancel-poll-btn'),
   btnOpenSaved: $('btn-open-saved-messages'), savedCountBadge: $('saved-count-badge'),
   savedModal: $('saved-messages-modal'), closeSavedModal: $('close-saved-modal'), savedList: $('saved-messages-list'),
+  btnOpenSearch: $('btn-open-search'), searchPopover: $('search-popover'),
+  closeSearchPopover: $('close-search-popover'), chatSearchIn: $('chat-search-input'), chatSearchResults: $('chat-search-results'),
+  chatEditBar: $('chat-edit-bar'), chatEditCancel: $('chat-edit-cancel'),
+  dmRailList: $('dm-rail-list'), dmRailSep: $('dm-rail-sep'),
   btnOpenPins: $('btn-open-pins'), pinsCountBadge: $('pins-count-badge'),
   pinnedPopover: $('pinned-popover'), closePinsPopover: $('close-pins-popover'), pinnedList: $('pinned-messages-list'),
   chatReplyBar: $('chat-reply-bar'), chatReplyAuthor: $('chat-reply-author'),
@@ -597,6 +604,7 @@ const els = {
   vidPrev: $('settings-video-preview'), vidPh: $('settings-video-placeholder'), btnVidPrev: $('btn-video-preview'),
   setNotifyMode: $('set-notify-mode'),
   setChatSounds: $('set-chat-sounds'), setJoinMuted: $('set-join-muted'),
+  rowGameActivity: $('row-game-activity'), setGameActivity: $('set-game-activity'),
   rowCloseToTray: $('row-close-to-tray'), setCloseToTray: $('set-close-to-tray'),
   settingsUserIdLabel: $('settings-userid-label'), btnLogout: $('btn-logout'),
   tabBtnRes: $('tab-btn-resources'), resTotalRam: $('res-total-ram'), resTotalCpu: $('res-total-cpu'),
@@ -1236,11 +1244,61 @@ function updateMentionPickerFromInput() {
   renderMentionPicker();
 }
 
-// ===================== FAR-LEFT CIRCULAR SERVER RAIL =====================
+// ===================== FAR-LEFT CIRCULAR SERVER & DM RAIL =====================
 function renderGroupRail() {
   els.groupRailList.innerHTML = '';
+  if (els.dmRailList) els.dmRailList.innerHTML = '';
 
-  for (const srv of state.servers) {
+  const dms = state.servers.filter((s) => s.isDm);
+  const regularServers = state.servers.filter((s) => !s.isDm);
+
+  if (els.dmRailList && els.dmRailSep) {
+    els.dmRailList.classList.toggle('hidden', dms.length === 0);
+    els.dmRailSep.classList.toggle('hidden', dms.length === 0);
+    for (const dm of dms) {
+      const isMutedSrv = state.mutedServers.has(dm.id);
+      const unread = getServerUnreadSummary(dm.id);
+      const wrap = document.createElement('div');
+      wrap.className = `rail-item-wrap${dm.id === state.groupId ? ' active' : ''}${!isMutedSrv && unread.count > 0 ? ' has-unread' : ''}${isMutedSrv ? ' is-muted' : ''}`;
+      wrap.dataset.serverId = dm.id;
+      const pill = document.createElement('span');
+      pill.className = 'rail-pill';
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'rail-item dm-item';
+      btn.title = `Özel Sohbet: ${dm.name} • Sağ tık: seçenekler`;
+      if (dm.icon) {
+        const img = document.createElement('img');
+        img.src = dm.icon;
+        img.alt = dm.name;
+        img.draggable = false;
+        btn.appendChild(img);
+      } else {
+        btn.style.background = stringToGradient(dm.name);
+        btn.textContent = getInitials(dm.name);
+      }
+      btn.addEventListener('click', () => {
+        if (dm.id !== state.groupId) switchToServer(dm.id);
+      });
+      btn.addEventListener('contextmenu', (e) => openGroupContextMenu(e, dm, btn));
+      wrap.append(pill, btn);
+      if (isMutedSrv) {
+        const md = document.createElement('span');
+        md.className = 'rail-muted-dot';
+        md.textContent = '×';
+        wrap.appendChild(md);
+      } else if (unread.mentions > 0 || unread.count > 0) {
+        const badge = document.createElement('span');
+        badge.className = 'rail-badge';
+        const n = unread.mentions > 0 ? unread.mentions : unread.count;
+        badge.textContent = n > 99 ? '99+' : String(n);
+        wrap.appendChild(badge);
+      }
+      els.dmRailList.appendChild(wrap);
+    }
+  }
+
+  for (const srv of regularServers) {
     const isMutedSrv = state.mutedServers.has(srv.id);
     const unread = getServerUnreadSummary(srv.id);
     const wrap = document.createElement('div');
@@ -1537,6 +1595,8 @@ function openMessageContextMenu(e, msg, highlightEl = null) {
   }
 
   const canDel = canDeleteMessage(msg);
+  const canEdit = Boolean(msg.from === state.selfId && !msg.poll && !msg.forwarded && !msg._e2eeLocked);
+  if (els.mCtxEdit) els.mCtxEdit.classList.toggle('hidden', !canEdit);
   els.mCtxPinLabel.textContent = msg.pinned ? 'Sabitlemeyi Kaldır' : 'Mesajı Sabitle';
   els.mCtxSaveLabel.textContent = isMessageSaved(msg.id) ? 'Kaydedilenlerden Çıkar' : 'Mesajı Kaydet';
   els.mCtxDelSep.classList.toggle('hidden', !canDel);
@@ -1555,7 +1615,79 @@ function openMessageContextMenu(e, msg, highlightEl = null) {
   els.mCtxMenu.style.top = `${y}px`;
 }
 
+function clearEditingMessage() {
+  state.editingMessage = null;
+  if (els.chatEditBar) els.chatEditBar.classList.add('hidden');
+}
+
+function startEditingMessage(msg) {
+  if (!msg || !msg.id || msg.from !== state.selfId || msg.poll || msg.forwarded || msg._e2eeLocked) return;
+  clearReplyTarget();
+  state.editingMessage = { id: msg.id, origText: msg.text || '' };
+  if (els.chatEditBar) els.chatEditBar.classList.remove('hidden');
+  els.chatIn.value = msg.text || '';
+  els.chatIn.focus();
+  els.chatIn.setSelectionRange(els.chatIn.value.length, els.chatIn.value.length);
+}
+
+function closeSearchPopover() {
+  if (!els.searchPopover) return;
+  els.searchPopover.classList.add('hidden');
+  if (els.chatSearchResults) els.chatSearchResults.innerHTML = '';
+}
+
+function renderSearchResults() {
+  if (!els.chatSearchResults || !els.chatSearchIn) return;
+  const q = els.chatSearchIn.value.trim().toLocaleLowerCase('tr-TR');
+  if (!q) {
+    els.chatSearchResults.innerHTML = '<div class="muted-small" style="padding:12px;text-align:center;">Aramak için bir kelime veya isim yaz.</div>';
+    return;
+  }
+  const matches = [];
+  for (let i = state.chatMessages.length - 1; i >= 0; i--) {
+    const m = state.chatMessages[i];
+    if (!m || m._e2eeLocked) continue;
+    const hay = `${m.name || ''} ${m.text || ''} ${m.attachment?.name || ''}`.toLocaleLowerCase('tr-TR');
+    if (hay.includes(q)) {
+      matches.push(m);
+      if (matches.length >= 30) break;
+    }
+  }
+  if (matches.length === 0) {
+    els.chatSearchResults.innerHTML = '<div class="muted-small" style="padding:12px;text-align:center;">Eşleşen mesaj bulunamadı.</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const m of matches) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'search-result-item';
+    const { label: tLabel } = formatMessageTimestamp(m.ts);
+    btn.innerHTML = `
+      <div class="search-result-meta"><strong>${escapeHtml(m.name || 'Üye')}</strong><span>${escapeHtml(tLabel)}</span></div>
+      <div class="search-result-text">${escapeHtml(m.text || (m.attachment ? `📎 ${m.attachment.name}` : ''))}</div>`;
+    btn.addEventListener('click', () => {
+      closeSearchPopover();
+      if (m.id) focusMessageInChat(m.id);
+    });
+    frag.appendChild(btn);
+  }
+  els.chatSearchResults.replaceChildren(frag);
+}
+
+function openSearchPopover() {
+  if (!els.searchPopover) return;
+  closeAllContextMenus();
+  closeEmojiPicker();
+  els.pinnedPopover.classList.add('hidden');
+  els.searchPopover.classList.remove('hidden');
+  renderSearchResults();
+  els.chatSearchIn?.focus();
+  els.chatSearchIn?.select();
+}
+
 function startReplyingTo(msg) {
+  clearEditingMessage();
   if (!msg || !msg.id) return;
   state.replyingTo = {
     id: msg.id,
@@ -2722,6 +2854,41 @@ function syncOwnerControlsUI() {
   }
 }
 
+function attachChannelDragReorder(row, chId, chType, listRef) {
+  if (!state.isOwner || state.isDm) return;
+  row.draggable = true;
+  row.dataset.chId = chId;
+  row.addEventListener('dragstart', (e) => {
+    row.classList.add('ch-dragging');
+    e.dataTransfer.effectAllowed = 'move';
+    e.dataTransfer.setData('text/plain', `${chType}:${chId}`);
+  });
+  row.addEventListener('dragend', () => {
+    row.classList.remove('ch-dragging');
+    document.querySelectorAll('.channel-row.ch-drag-over').forEach((el) => el.classList.remove('ch-drag-over'));
+  });
+  row.addEventListener('dragover', (e) => {
+    e.preventDefault();
+    row.classList.add('ch-drag-over');
+  });
+  row.addEventListener('dragleave', () => row.classList.remove('ch-drag-over'));
+  row.addEventListener('drop', (e) => {
+    e.preventDefault();
+    row.classList.remove('ch-drag-over');
+    const raw = e.dataTransfer.getData('text/plain') || '';
+    if (!raw.startsWith(`${chType}:`)) return;
+    const srcId = raw.slice(chType.length + 1);
+    if (!srcId || srcId === chId) return;
+    const ids = listRef.map((c) => c.id);
+    const fromIdx = ids.indexOf(srcId);
+    const toIdx = ids.indexOf(chId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    const [moved] = ids.splice(fromIdx, 1);
+    ids.splice(toIdx, 0, moved);
+    wsSend({ type: 'reorder-channels', channelType: chType, orderedIds: ids });
+  });
+}
+
 function renderTextChannels() {
   const frag = document.createDocumentFragment();
   const activeCh = state.textChannels.find((c) => c.id === state.activeTextChannelId) || state.textChannels[0];
@@ -2775,6 +2942,7 @@ function renderTextChannels() {
         wsSend({ type: 'open-text-channel', channelId: ch.id });
       }
     });
+    attachChannelDragReorder(row, ch.id, 'text', state.textChannels);
     frag.appendChild(row);
   }
   els.textChList.replaceChildren(frag);
@@ -2873,6 +3041,7 @@ function renderChannels() {
       if (voiceConn.status === 'connected' && state.voiceServerId === state.groupId && state.activeChannelId === ch.id) return;
       joinVoiceChannel(ch.id, state.groupId);
     });
+    attachChannelDragReorder(row, ch.id, 'voice', state.channels);
     block.appendChild(row);
 
     const chBot = state.musicBots.find((b) => b.channelId === ch.id);
@@ -3045,6 +3214,14 @@ function renderRightOnline() {
     sub.className = `online-member-sub${ch ? ' in-voice' : ''}`;
     sub.textContent = !isOnline ? 'Çevrimdışı' : ch ? `🔊 ${ch.name}` : 'Çevrimiçi';
     meta.append(nm, sub);
+    if (isOnline && m.activity && m.activity.name) {
+      const gameEl = document.createElement('span');
+      gameEl.className = 'member-game-sub';
+      const mins = m.activity.startedAt ? Math.max(1, Math.floor((Date.now() - m.activity.startedAt) / 60000)) : 0;
+      gameEl.textContent = mins > 1 ? `🎮 ${m.activity.name} (${mins} dk)` : `🎮 ${m.activity.name}`;
+      gameEl.title = `Oynuyor: ${m.activity.name}`;
+      meta.appendChild(gameEl);
+    }
     left.append(avWrap, meta);
 
     row.appendChild(left);
@@ -3967,6 +4144,10 @@ function openWs() {
       state.serverName = msg.serverName || 'ÇakmaDC Sunucusu';
       state.serverIcon = msg.serverIcon || '';
       state.isOwner = Boolean(msg.isOwner);
+      state.isDm = Boolean(msg.isDm);
+      clearEditingMessage();
+      closeSearchPopover();
+      if (els.copyInviteBtn) els.copyInviteBtn.classList.toggle('hidden', state.isDm);
       state.textChannels = Array.isArray(msg.textChannels) ? msg.textChannels : [];
       state.activeTextChannelId = msg.activeTextChannelId || state.textChannels[0]?.id || 'genel';
       state.channels = msg.channels || [];
@@ -4404,6 +4585,39 @@ function openWs() {
           audioEngine.playSound(isMessageMentioningSelf(msg) ? 'mention' : 'chat');
         }
       }
+    } else if (msg.type === 'servers-list-updated') {
+      state.servers = applyServerOrder(Array.isArray(msg.servers) ? msg.servers : state.servers);
+      renderGroupRail();
+    } else if (msg.type === 'message-edited') {
+      if (msg.serverId !== state.groupId || msg.channelId !== state.activeTextChannelId) return;
+      const targetMsg = state.chatMessages.find((m) => m.id === msg.messageId);
+      const tempObj = { text: msg.text, _rawText: msg.text };
+      await decryptMessageInPlace(msg.serverId, tempObj);
+      if (targetMsg) {
+        targetMsg._rawText = tempObj._rawText;
+        targetMsg.text = tempObj.text;
+        targetMsg.editedAt = msg.editedAt || Date.now();
+      }
+      const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
+      for (const row of rows) {
+        if (row.dataset.msgId !== msg.messageId) continue;
+        const textEl = row.querySelector('.chat-msg-text');
+        if (textEl) textEl.innerHTML = linkify(tempObj.text);
+        const head = row.querySelector('.chat-msg-head');
+        if (head && !head.querySelector('.chat-edited-tag')) {
+          const et = document.createElement('span');
+          et.className = 'chat-edited-tag';
+          et.textContent = '(düzenlendi)';
+          head.appendChild(et);
+        }
+        break;
+      }
+      if (Array.isArray(msg.pinnedMessages)) {
+        state.pinnedMessages = msg.pinnedMessages;
+        await decryptMessageList(state.groupId, state.pinnedMessages);
+        renderPinsUI();
+      }
+      schedulePcBackupSave();
     } else if (msg.type === 'message-deleted') {
       handleMessageDeleted(msg.messageId, msg.serverId, msg.channelId);
       if (Array.isArray(msg.pinnedMessages) && msg.serverId === state.groupId && msg.channelId === state.activeTextChannelId) {
@@ -5405,7 +5619,8 @@ function buildChatRow(msg, isLive = false) {
   const { label: timeLabel, full: timeFull } = formatMessageTimestamp(msg.ts);
   const head = document.createElement('div');
   head.className = 'chat-msg-head';
-  head.innerHTML = `<span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span>${msg.pinned ? '<span class="chat-pin-badge">Sabitlendi</span>' : ''}`;
+  const editedHtml = msg.editedAt ? `<span class="chat-edited-tag" title="Düzenlendi: ${escapeHtml(formatMessageTimestamp(msg.editedAt).full)}">(düzenlendi)</span>` : '';
+  head.innerHTML = `<span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span>${editedHtml}${msg.pinned ? '<span class="chat-pin-badge">Sabitlendi</span>' : ''}`;
   body.appendChild(head);
 
   const appendAttachmentTo = (targetEl) => {
@@ -5836,6 +6051,10 @@ function syncSettingsUI() {
   els.setChatSounds.checked = s.chatSounds !== false;
   els.setJoinMuted.checked = Boolean(s.joinMuted);
   if (isTauri) {
+    if (els.rowGameActivity) {
+      els.rowGameActivity.classList.remove('hidden');
+      els.setGameActivity.checked = s.shareGameActivity !== false;
+    }
     els.rowCloseToTray.classList.remove('hidden');
     els.setCloseToTray.checked = s.closeToTray !== false;
   }
@@ -6502,6 +6721,22 @@ function bindEvents() {
         return;
       }
     }
+    if (e.key === 'Escape' && state.editingMessage) {
+      e.preventDefault();
+      clearEditingMessage();
+      els.chatIn.value = '';
+      return;
+    }
+    if (e.key === 'ArrowUp' && !els.chatIn.value.trim() && !state.editingMessage) {
+      for (let i = state.chatMessages.length - 1; i >= 0; i--) {
+        const m = state.chatMessages[i];
+        if (m && m.id && m.from === state.selfId && !m.poll && !m.forwarded && !m._e2eeLocked) {
+          e.preventDefault();
+          startEditingMessage(m);
+          break;
+        }
+      }
+    }
   });
   els.chatIn.addEventListener('blur', () => {
     setTimeout(() => closeMentionPicker(), 120);
@@ -6514,6 +6749,17 @@ function bindEvents() {
     emitTypingSignal(false);
     const t = els.chatIn.value.trim();
     if (!t) return;
+    if (state.editingMessage) {
+      const editId = state.editingMessage.id;
+      const orig = state.editingMessage.origText;
+      clearEditingMessage();
+      els.chatIn.value = '';
+      if (t !== orig) {
+        const wireText = e2ee.hasServerKey(state.groupId) ? await e2ee.encryptText(state.groupId, t) : t;
+        wsSend({ type: 'edit-message', messageId: editId, text: wireText });
+      }
+      return;
+    }
     if (handleMusicSlashCommand(t)) {
       els.chatIn.value = '';
       return;
@@ -6534,6 +6780,29 @@ function bindEvents() {
   });
 
   els.chatReplyCancel.addEventListener('click', clearReplyTarget);
+  if (els.chatEditCancel) {
+    els.chatEditCancel.addEventListener('click', () => {
+      clearEditingMessage();
+      els.chatIn.value = '';
+    });
+  }
+  if (els.btnOpenSearch) {
+    els.btnOpenSearch.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (els.searchPopover.classList.contains('hidden')) openSearchPopover();
+      else closeSearchPopover();
+    });
+  }
+  if (els.closeSearchPopover) els.closeSearchPopover.addEventListener('click', closeSearchPopover);
+  if (els.chatSearchIn) els.chatSearchIn.addEventListener('input', renderSearchResults);
+  window.addEventListener('keydown', (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f' && state.connectedServer) {
+      e.preventDefault();
+      openSearchPopover();
+    } else if (e.key === 'Escape' && els.searchPopover && !els.searchPopover.classList.contains('hidden')) {
+      closeSearchPopover();
+    }
+  });
   els.btnOpenSaved.addEventListener('click', openSavedMessagesModal);
   els.closeSavedModal.addEventListener('click', closeSavedMessagesModal);
   els.savedModal.addEventListener('click', (e) => { if (e.target === els.savedModal) closeSavedMessagesModal(); });
@@ -6562,6 +6831,13 @@ function bindEvents() {
     closeAllContextMenus();
     if (msg) toggleEmojiPicker(true, msg.id);
   });
+  if (els.mCtxEdit) {
+    els.mCtxEdit.addEventListener('click', () => {
+      const msg = state.msgCtxTarget;
+      closeAllContextMenus();
+      if (msg) startEditingMessage(msg);
+    });
+  }
   els.mCtxReply.addEventListener('click', () => {
     const msg = state.msgCtxTarget;
     closeAllContextMenus();
@@ -6679,6 +6955,14 @@ function bindEvents() {
     closeAllContextMenus();
     if (target) startWatchingStream(target.id);
   });
+  if (els.ctxDmBtn) {
+    els.ctxDmBtn.addEventListener('click', () => {
+      const target = state.ctxTargetPeer;
+      closeAllContextMenus();
+      if (!target || target.id === state.selfId) return;
+      wsSend({ type: 'open-dm', targetUserId: target.id });
+    });
+  }
   els.ctxKickBtn.addEventListener('click', async () => {
     const target = state.ctxTargetPeer;
     closeAllContextMenus();
@@ -6918,6 +7202,16 @@ function bindEvents() {
     });
   });
   els.setJoinMuted.addEventListener('change', () => applySetting({ joinMuted: els.setJoinMuted.checked }));
+  if (els.setGameActivity) {
+    els.setGameActivity.addEventListener('change', () => {
+      const val = els.setGameActivity.checked;
+      applySetting({ shareGameActivity: val });
+      if (!val && state.currentActivity) {
+        state.currentActivity = null;
+        wsSend({ type: 'state', activity: null });
+      }
+    });
+  }
   els.setCloseToTray.addEventListener('change', () => {
     const val = els.setCloseToTray.checked;
     applySetting({ closeToTray: val });
@@ -7040,7 +7334,35 @@ function bindEvents() {
   }
 
   initAutoUpdater();
+  initGameActivityWatcher();
 })();
+
+function initGameActivityWatcher() {
+  if (!isTauri) return;
+  const poll = async () => {
+    if (!state.connectedServer || !ws || ws.readyState !== WebSocket.OPEN) return;
+    if (audioEngine.settings.shareGameActivity === false) {
+      if (state.currentActivity) {
+        state.currentActivity = null;
+        wsSend({ type: 'state', activity: null });
+      }
+      return;
+    }
+    try {
+      const gameName = await tauriInvoke('detect_running_game');
+      const prevName = state.currentActivity?.name || null;
+      if (gameName && gameName !== prevName) {
+        state.currentActivity = { name: gameName, startedAt: Date.now() };
+        wsSend({ type: 'state', activity: state.currentActivity });
+      } else if (!gameName && prevName) {
+        state.currentActivity = null;
+        wsSend({ type: 'state', activity: null });
+      }
+    } catch {}
+  };
+  setTimeout(poll, 8000);
+  setInterval(poll, 25_000);
+}
 
 // =========================================================================
 // OTOMATİK GÜNCELLEME (GitHub Releases — aso6060/cakmadc)

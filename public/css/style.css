@@ -2087,3 +2087,89 @@ body.app-hidden *::after {
   padding: 1px 6px;
   margin-right: 4px;
 }
+
+/* ===================== AŞAMA 3-5: DÜZENLEME, ARAMA, OYUN DURUMU, DM & KANAL SIRALAMA ===================== */
+.chat-edited-tag {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  margin-left: 5px;
+  font-style: italic;
+  user-select: none;
+}
+.chat-edit-bar {
+  border-top: 1px solid rgba(108, 99, 255, 0.35);
+  background: rgba(108, 99, 255, 0.08);
+}
+.search-popover-input-wrap {
+  padding: 8px 10px 4px;
+}
+.search-popover-input-wrap input {
+  width: 100%;
+  padding: 7px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(12, 14, 22, 0.85);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.search-popover-input-wrap input:focus {
+  border-color: var(--accent, #6c63ff);
+}
+.search-result-item {
+  width: 100%;
+  text-align: left;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  background: rgba(255, 255, 255, 0.02);
+  color: var(--text);
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.search-result-item:hover {
+  background: rgba(108, 99, 255, 0.14);
+  border-color: rgba(108, 99, 255, 0.35);
+}
+.search-result-meta {
+  display: flex;
+  justify-content: space-between;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+.search-result-text {
+  font-size: 12.5px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.member-game-sub {
+  display: block;
+  font-size: 11px;
+  color: #86efac;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  margin-top: 1px;
+}
+.dm-rail-list {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.dm-rail-list.hidden,
+.rail-sep.hidden {
+  display: none !important;
+}
+.rail-item.dm-item {
+  border-radius: 50%;
+  border: 1.5px solid rgba(108, 99, 255, 0.45);
+}
+.channel-row.ch-dragging { opacity: 0.45; }
+.channel-row.ch-drag-over {
+  box-shadow: inset 0 2px 0 0 var(--accent, #6c63ff);
+}

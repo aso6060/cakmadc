@@ -39,6 +39,7 @@
         <button type="button" id="ctx-boost-btn" class="btn btn-ghost btn-xs">%150</button>
       </div>
     </div>
+    <button type="button" id="ctx-dm-btn" class="ctx-action-btn">💬 Özel Mesaj Gönder</button>
     <button type="button" id="ctx-watch-btn" class="ctx-action-btn accent hidden">🔴 Yayını İzle</button>
     <button type="button" id="ctx-kick-btn" class="ctx-action-btn danger hidden">Sunucudan At</button>
   </div>
@@ -53,6 +54,10 @@
       <button type="button" id="m-ctx-react-more" class="quick-react-btn quick-react-more" title="Tüm emojilerden tepki ekle">+</button>
     </div>
     <div class="ctx-divider"></div>
+    <button type="button" id="m-ctx-edit" class="ctx-action-btn ctx-icon-row hidden">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>
+      <span>Düzenle</span>
+    </button>
     <button type="button" id="m-ctx-reply" class="ctx-action-btn ctx-icon-row">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 14 4 9 9 4"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/></svg>
       <span>Yanıtla</span>
@@ -175,6 +180,8 @@
 
     <section id="server-view" class="server-view hidden">
       <nav class="group-rail" aria-label="Gruplar">
+        <div id="dm-rail-list" class="dm-rail-list hidden"></div>
+        <div id="dm-rail-sep" class="rail-sep hidden"></div>
         <div id="group-rail-list" class="group-rail-list"></div>
         <div class="rail-sep"></div>
         <button type="button" id="btn-open-group-modal" class="rail-item rail-add" title="Yeni Grup Kur veya Linkle Katıl">
@@ -274,6 +281,9 @@
             <span id="active-voice-pill" class="active-voice-pill hidden"></span>
           </div>
           <div class="header-right">
+            <button type="button" id="btn-open-search" class="icon-btn pin-header-btn" title="Mesajlarda Ara (Ctrl+F)">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+            </button>
             <button type="button" id="btn-open-pins" class="icon-btn pin-header-btn" title="Sabitlenen Mesajlar">
               <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
               <span id="pins-count-badge" class="header-badge hidden">0</span>
@@ -283,6 +293,16 @@
               <span class="signal-bars"><i></i><i></i><i></i></span>
               <span id="ping-text">-- ms</span>
             </div>
+          </div>
+          <div id="search-popover" class="pinned-popover search-popover hidden" role="dialog" aria-label="Mesajlarda Ara">
+            <div class="pinned-popover-head">
+              <strong class="pinned-head-title">🔍 Mesajlarda Ara</strong>
+              <button type="button" id="close-search-popover" class="icon-btn-tiny">&times;</button>
+            </div>
+            <div class="search-popover-input-wrap">
+              <input id="chat-search-input" type="text" placeholder="Kelime veya gönderen ara..." autocomplete="off" />
+            </div>
+            <div id="chat-search-results" class="pinned-messages-list"></div>
           </div>
           <div id="pinned-popover" class="pinned-popover hidden" role="dialog" aria-label="Sabitlenen Mesajlar">
             <div class="pinned-popover-head">
@@ -381,6 +401,14 @@
         </div>
 
         <div id="chat-typing-bar" class="chat-typing-bar hidden" aria-live="polite"></div>
+
+        <div id="chat-edit-bar" class="chat-reply-bar chat-edit-bar hidden">
+          <div class="chat-reply-bar-left">
+            <span class="chat-reply-bar-label">✏️ Mesaj düzenleniyor</span>
+            <span class="chat-reply-snippet">Kaydetmek için Enter, iptal için Esc</span>
+          </div>
+          <button type="button" id="chat-edit-cancel" class="icon-btn-tiny" title="Düzenlemeyi iptal et">&times;</button>
+        </div>
 
         <div id="chat-reply-bar" class="chat-reply-bar hidden">
           <div class="chat-reply-bar-left">
@@ -891,6 +919,13 @@
                 </div>
                 <label class="switch"><input type="checkbox" id="set-join-muted" /><span class="slider"></span></label>
               </div>
+              <div id="row-game-activity" class="toggle-row hidden">
+                <div>
+                  <strong>Oynadığım Oyunu Göster</strong>
+                  <p class="muted-small">Açık olan oyun profilinin altında görünür (25 sn'de bir hafif kontrol).</p>
+                </div>
+                <label class="switch"><input type="checkbox" id="set-game-activity" checked /><span class="slider"></span></label>
+              </div>
               <div id="row-close-to-tray" class="toggle-row hidden">
                 <div>
                   <strong>X'e Basınca Tepsiye Küçült</strong>
@@ -966,6 +1001,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=26"></script>
+  <script type="module" src="/js/app.js?v=27"></script>
 </body>
 </html>
