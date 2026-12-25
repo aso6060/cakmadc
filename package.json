@@ -1,6 +1,6 @@
 {
   "name": "sesegel-server",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "description": "ÇakmaDC 7/24 bulut sinyal ve SQLite mesaj sunucusu",
   "main": "server.js",
   "scripts": {

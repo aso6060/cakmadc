@@ -487,7 +487,12 @@ const state = {
   appHidden: false,
   windowFocused: typeof document !== 'undefined' ? !document.hidden : true,
   unreadByChannel: new Map(), // "serverId:channelId" -> { count, mentions }
-  mutedServers: new Set(loadJson('cakmadc_muted_servers_v1', [])),
+  mutedServers: (() => {
+    try {
+      const parsed = JSON.parse(localStorage.getItem('cakmadc_muted_servers_v1') || '[]');
+      return new Set(Array.isArray(parsed) ? parsed : []);
+    } catch { return new Set(); }
+  })(),
   typingUsers: new Map(), // "serverId:channelId:userId" -> { serverId, channelId, name, timer }
   mentionActiveIdx: 0,
   mentionStartPos: -1,
