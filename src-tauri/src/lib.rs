@@ -33,6 +33,23 @@ fn cleanup_old_update_files() {
 struct CloseToTray(Arc<AtomicBool>);
 struct CpuTracker(Mutex<HashMap<u32, (u64, Instant)>>);
 struct PendingInvite(Mutex<Option<String>>);
+struct SystemAudioState(Mutex<Option<Arc<AtomicBool>>>);
+
+fn b64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 0x3F) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 0x3F) as usize] as char } else { '=' });
+    }
+    out
+}
 
 struct MouseBind {
     action: String,
@@ -326,6 +343,29 @@ mod win_native {
         fn GetAsyncKeyState(v_key: i32) -> i16;
     }
 
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ShellExecuteW(
+            hwnd: isize,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    pub fn open_url_in_browser(url: &str) -> Result<(), String> {
+        let op = to_wide("open");
+        let target = to_wide(url);
+        let ret = unsafe { ShellExecuteW(0, op.as_ptr(), target.as_ptr(), null(), null(), 1) };
+        if ret > 32 {
+            Ok(())
+        } else {
+            Err("Tarayıcı açılamadı".into())
+        }
+    }
+
     pub fn is_vk_down(vk: i32) -> bool {
         unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }
@@ -496,6 +536,199 @@ mod win_native {
         else { name.to_string() }
     }
 
+    pub fn run_wasapi_loopback(app: tauri::AppHandle, running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        use tauri::Emitter;
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
+            MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+            WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
+        };
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
+            COINIT_MULTITHREADED,
+        };
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            struct ComGuard;
+            impl Drop for ComGuard {
+                fn drop(&mut self) {
+                    unsafe { CoUninitialize(); }
+                }
+            }
+            let _com_guard = ComGuard;
+
+            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("WASAPI enumerator hatası: {e}"))?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("Varsayılan ses aygıtı bulunamadı: {e}"))?;
+            let audio_client: IAudioClient = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("IAudioClient başlatılamadı: {e}"))?;
+
+            let mix_ptr: *mut WAVEFORMATEX = audio_client
+                .GetMixFormat()
+                .map_err(|e| format!("Ses formatı okunamadı: {e}"))?;
+            if mix_ptr.is_null() {
+                return Err("Ses formatı boş döndü".into());
+            }
+
+            let wf = std::ptr::read_unaligned(mix_ptr);
+            let channels = (wf.nChannels as usize).max(1);
+            let src_rate = (wf.nSamplesPerSec as u32).max(8000);
+            let bits = wf.wBitsPerSample;
+            let mut is_float = wf.wFormatTag == 3;
+            if wf.wFormatTag == 0xFFFE && wf.cbSize >= 22 {
+                let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                let sub = ext.SubFormat;
+                if sub.data1 == 3 {
+                    is_float = true;
+                }
+            }
+
+            let init_res = audio_client.Initialize(
+                AUDCLNT_SHAREMODE_SHARED,
+                AUDCLNT_STREAMFLAGS_LOOPBACK,
+                400_000, // 40ms
+                0,
+                mix_ptr,
+                None,
+            );
+            CoTaskMemFree(Some(mix_ptr as *const c_void));
+            init_res.map_err(|e| format!("WASAPI Loopback başlatılamadı: {e}"))?;
+
+            let capture: IAudioCaptureClient = audio_client
+                .GetService()
+                .map_err(|e| format!("IAudioCaptureClient alınamadı: {e}"))?;
+            audio_client
+                .Start()
+                .map_err(|e| format!("WASAPI ses akışı başlatılamadı: {e}"))?;
+
+            const TARGET_RATE: u32 = 24_000;
+            const FRAME_SAMPLES: usize = 960; // 40ms @ 24kHz
+            let step = src_rate as f64 / TARGET_RATE as f64;
+            let mut frac: f64 = 0.0;
+            let mut prev_sample: f32 = 0.0;
+            let mut out_buf: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES);
+            let mut frame_peak: f32 = 0.0;
+            let mut hang_frames: u32 = 0;
+            let mut was_sending = false;
+            let mut mono_buf: Vec<f32> = Vec::with_capacity(2048);
+
+            while running.load(Ordering::Relaxed) {
+                let mut pkt_len = match capture.GetNextPacketSize() {
+                    Ok(n) => n,
+                    Err(_) => break,
+                };
+                while pkt_len > 0 && running.load(Ordering::Relaxed) {
+                    let mut data_ptr = std::ptr::null_mut();
+                    let mut num_frames = 0u32;
+                    let mut flags = 0u32;
+                    if capture.GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None).is_err() {
+                        break;
+                    }
+                    let nf = num_frames as usize;
+                    mono_buf.clear();
+                    if nf > 0 {
+                        let is_silent = (flags & 0x2) != 0 || data_ptr.is_null();
+                        if is_silent {
+                            mono_buf.resize(nf, 0.0);
+                        } else if is_float && bits == 32 {
+                            let fslice = std::slice::from_raw_parts(data_ptr as *const f32, nf * channels);
+                            for f in 0..nf {
+                                let mut acc = 0.0f32;
+                                for c in 0..channels {
+                                    acc += fslice[f * channels + c];
+                                }
+                                mono_buf.push(acc / channels as f32);
+                            }
+                        } else if bits == 16 {
+                            let islice = std::slice::from_raw_parts(data_ptr as *const i16, nf * channels);
+                            for f in 0..nf {
+                                let mut acc = 0.0f32;
+                                for c in 0..channels {
+                                    acc += islice[f * channels + c] as f32 / 32768.0;
+                                }
+                                mono_buf.push(acc / channels as f32);
+                            }
+                        } else {
+                            mono_buf.resize(nf, 0.0);
+                        }
+                    }
+                    let _ = capture.ReleaseBuffer(num_frames);
+
+                    // Resample mono_buf (src_rate) -> TARGET_RATE (24kHz) with linear interpolation
+                    let len = mono_buf.len();
+                    if len > 0 {
+                        let mut pos = frac;
+                        while (pos as usize) < len {
+                            let idx = pos as usize;
+                            let t = (pos - idx as f64) as f32;
+                            let s0 = if idx == 0 { prev_sample } else { mono_buf[idx - 1] };
+                            let s1 = mono_buf[idx];
+                            let mut val = s0 + (s1 - s0) * t;
+                            let a = val.abs();
+                            if a > frame_peak { frame_peak = a; }
+                            if val > 0.96 || val < -0.96 { val = val.tanh(); }
+                            out_buf.push((val * 32767.0) as i16);
+                            if out_buf.len() >= FRAME_SAMPLES {
+                                let peak = frame_peak;
+                                frame_peak = 0.0;
+                                if peak >= 0.00015 {
+                                    hang_frames = 12;
+                                } else if hang_frames > 0 {
+                                    hang_frames -= 1;
+                                } else {
+                                    was_sending = false;
+                                    out_buf.clear();
+                                    pos += step;
+                                    continue;
+                                }
+                                let is_start = !was_sending;
+                                let is_end = hang_frames == 0;
+                                was_sending = !is_end;
+                                let fade = 32usize.min(out_buf.len());
+                                if is_start {
+                                    for i in 0..fade {
+                                        out_buf[i] = ((out_buf[i] as f32) * (i as f32 / fade as f32)) as i16;
+                                    }
+                                }
+                                if is_end {
+                                    let n = out_buf.len();
+                                    for i in 0..fade {
+                                        out_buf[n - 1 - i] = ((out_buf[n - 1 - i] as f32) * (i as f32 / fade as f32)) as i16;
+                                    }
+                                }
+                                let mut frame = Vec::with_capacity(8 + FRAME_SAMPLES * 2);
+                                frame.extend_from_slice(b"CDS1");
+                                frame.extend_from_slice(&TARGET_RATE.to_le_bytes());
+                                for &s in &out_buf {
+                                    frame.extend_from_slice(&s.to_le_bytes());
+                                }
+                                out_buf.clear();
+                                let b64 = super::b64_encode(&frame);
+                                let _ = app.emit("system-audio-frame", b64);
+                            }
+                            pos += step;
+                        }
+                        frac = pos - len as f64;
+                        prev_sample = mono_buf[len - 1];
+                    }
+
+                    pkt_len = match capture.GetNextPacketSize() {
+                        Ok(n) => n,
+                        Err(_) => 0,
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            let _ = audio_client.Stop();
+        }
+        Ok(())
+    }
+
     pub fn collect_snapshot(prev_cpu: &mut HashMap<u32, (u64, Instant)>) -> ResourceSnapshot {
         let self_pid = std::process::id();
         let logical_cores = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
@@ -588,6 +821,10 @@ mod win_native {
     pub fn dpapi_encrypt(plain: &[u8]) -> Result<Vec<u8>, String> { Ok(plain.to_vec()) }
     pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, String> { Ok(cipher.to_vec()) }
     pub fn is_vk_down(_vk: i32) -> bool { false }
+    pub fn open_url_in_browser(_url: &str) -> Result<(), String> { Err("Desteklenmiyor".into()) }
+    pub fn run_wasapi_loopback(_app: tauri::AppHandle, _running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+        Err("WASAPI sadece Windows üzerinde desteklenir".into())
+    }
     pub fn register_custom_protocols() {}
     pub fn trim_working_set() {}
     pub fn trim_tree_working_sets() {}
@@ -768,6 +1005,194 @@ fn get_app_version() -> String {
 }
 
 #[tauri::command]
+fn start_system_audio_capture(app: AppHandle, sys_audio: State<'_, SystemAudioState>) -> Result<(), String> {
+    let mut guard = sys_audio.0.lock().unwrap();
+    if let Some(prev) = guard.take() {
+        prev.store(false, Ordering::Relaxed);
+    }
+    let running = Arc::new(AtomicBool::new(true));
+    let running_thread = running.clone();
+    *guard = Some(running);
+    std::thread::spawn(move || {
+        let _ = win_native::run_wasapi_loopback(app, running_thread);
+    });
+    Ok(())
+}
+
+#[tauri::command]
+fn stop_system_audio_capture(sys_audio: State<'_, SystemAudioState>) {
+    let mut guard = sys_audio.0.lock().unwrap();
+    if let Some(prev) = guard.take() {
+        prev.store(false, Ordering::Relaxed);
+    }
+}
+
+#[tauri::command]
+async fn check_latest_release() -> Result<String, String> {
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let mut cmd = std::process::Command::new("curl.exe");
+        cmd.args([
+            "-fsSL",
+            "-H", "User-Agent: CakmaDC-Updater",
+            "-H", "Accept: application/vnd.github+json",
+            "--connect-timeout", "10",
+            "--max-time", "20",
+            "https://api.github.com/repos/aso6060/cakmadc/releases/latest",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        if let Ok(out) = cmd.output() {
+            if out.status.success() && !out.stdout.is_empty() {
+                if let Ok(s) = String::from_utf8(out.stdout) {
+                    if s.trim_start().starts_with('{') {
+                        return Ok(s);
+                    }
+                }
+            }
+        }
+
+        // Fallback when GitHub API is rate-limited: resolve latest tag via web redirect!
+        let mut fb = std::process::Command::new("curl.exe");
+        fb.args([
+            "-fsSL",
+            "-I",
+            "-o", "NUL",
+            "-w", "%{url_effective}",
+            "-H", "User-Agent: CakmaDC-Updater",
+            "--connect-timeout", "10",
+            "--max-time", "20",
+            "https://github.com/aso6060/cakmadc/releases/latest",
+        ]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            fb.creation_flags(0x0800_0000);
+        }
+        let fb_out = fb.output().map_err(|e| format!("Güncelleme kontrolü başlatılamadı: {e}"))?;
+        let eff_url = String::from_utf8_lossy(&fb_out.stdout).trim().to_string();
+        if let Some(pos) = eff_url.rfind("/releases/tag/") {
+            let tag = eff_url[pos + "/releases/tag/".len()..].trim().trim_matches('/').to_string();
+            if !tag.is_empty() && tag.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_') {
+                let synth = format!(
+                    r#"{{"tag_name":"{tag}","body":"Yeni sürüm hazır.","assets":[{{"name":"CakmaDC.exe","browser_download_url":"https://github.com/aso6060/cakmadc/releases/download/{tag}/CakmaDC.exe"}}]}}"#
+                );
+                return Ok(synth);
+            }
+        }
+        Err("GitHub sürüm bilgisi alınamadı".into())
+    })
+    .await
+    .map_err(|e| format!("Güncelleme görevi hatası: {e}"))?
+}
+
+#[tauri::command]
+async fn download_file(url: String, filename: String) -> Result<String, String> {
+    let clean_url = url.trim().to_string();
+    let allowed = clean_url.starts_with("https://cakmadc-kabw.onrender.com/api/files/")
+        || clean_url.starts_with("http://127.0.0.1:")
+        || clean_url.starts_with("http://localhost:");
+    if !allowed || clean_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("Geçersiz dosya indirme adresi".into());
+    }
+
+    let safe_name: String = filename
+        .trim()
+        .chars()
+        .map(|c| match c {
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' => '_',
+            _ => c,
+        })
+        .take(120)
+        .collect();
+    let final_name = if safe_name.trim_matches('.').is_empty() {
+        "dosya.bin".to_string()
+    } else {
+        safe_name
+    };
+
+    tokio::task::spawn_blocking(move || -> Result<String, String> {
+        let base = std::env::var("USERPROFILE")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir());
+        let dl_dir = base.join("Downloads");
+        let _ = std::fs::create_dir_all(&dl_dir);
+
+        let mut dest = dl_dir.join(&final_name);
+        if dest.exists() {
+            let p = PathBuf::from(&final_name);
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("dosya");
+            let ext = p.extension().and_then(|s| s.to_str()).unwrap_or("");
+            for n in 1..=999 {
+                let candidate = if ext.is_empty() {
+                    format!("{stem} ({n})")
+                } else {
+                    format!("{stem} ({n}).{ext}")
+                };
+                let cand_path = dl_dir.join(&candidate);
+                if !cand_path.exists() {
+                    dest = cand_path;
+                    break;
+                }
+            }
+        }
+
+        let mut cmd = std::process::Command::new("curl.exe");
+        cmd.args([
+            "-fSL",
+            "--retry", "2",
+            "--connect-timeout", "15",
+            "--max-time", "300",
+            "-o",
+        ])
+        .arg(&dest)
+        .arg(&clean_url);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let status = cmd.status().map_err(|e| format!("İndirme başlatılamadı: {e}"))?;
+        if !status.success() {
+            let _ = std::fs::remove_file(&dest);
+            return Err("Dosya indirilemedi".into());
+        }
+        Ok(dest.to_string_lossy().to_string())
+    })
+    .await
+    .map_err(|e| format!("İndirme hatası: {e}"))?
+}
+
+#[tauri::command]
+fn reveal_in_folder(path: String) -> Result<(), String> {
+    let p = PathBuf::from(path.trim());
+    if !p.exists() {
+        return Err("Dosya bulunamadı".into());
+    }
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe")
+            .arg(format!("/select,{}", p.display()))
+            .spawn();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://"))
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Geçersiz bağlantı".into());
+    }
+    win_native::open_url_in_browser(trimmed)
+}
+
+#[tauri::command]
 async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
     let url = download_url.trim().to_string();
     if !url.starts_with(ALLOWED_UPDATE_PREFIX)
@@ -938,6 +1363,7 @@ pub fn run() {
         .manage(CpuTracker(Mutex::new(HashMap::new())))
         .manage(PendingInvite(Mutex::new(startup_invite)))
         .manage(InputWatcher(input_watcher))
+        .manage(SystemAudioState(Mutex::new(None)))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
             // Lightweight Windows global mouse-button & Push-to-Talk watcher (parks at 0% CPU when unused)
@@ -1077,6 +1503,12 @@ pub fn run() {
             set_global_shortcuts,
             set_global_ptt,
             get_app_version,
+            check_latest_release,
+            download_file,
+            reveal_in_folder,
+            open_external_url,
+            start_system_audio_capture,
+            stop_system_audio_capture,
             install_update
         ])
         .run(tauri::generate_context!())

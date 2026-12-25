@@ -335,6 +335,9 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .voice-media-btn:hover { background: rgba(255,255,255,0.12); }
 .voice-media-btn:active { transform: scale(0.95); }
 .voice-media-btn.active-on { background: rgba(45,212,167,0.2); border-color: rgba(45,212,167,0.45); color: #a7f3d0; }
+.voice-sys-audio-btn { width: 100%; }
+.toast.clickable { pointer-events: auto; cursor: pointer; text-decoration: underline dotted rgba(167, 243, 208, 0.55); }
+.toast.clickable:hover { filter: brightness(1.12); }
 
 .sidebar-user-bar {
   height: 52px; padding: 0 8px; background: #0d0f15; border-top: 1px solid var(--border);
@@ -556,7 +559,8 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .chat-msg-name { font-size: 13.5px; font-weight: 700; color: #c4b5fd; }
 .chat-msg-time { font-size: 10.5px; color: var(--dim); }
 .chat-msg-text { font-size: 14px; line-height: 1.45; color: var(--text); word-break: break-word; }
-.chat-msg-text a { color: var(--mint); text-decoration: underline; }
+.chat-msg-text a { color: var(--mint); text-decoration: underline; cursor: pointer; }
+.chat-msg-text a:hover { color: #a7f3d0; }
 .chat-form {
   position: relative;
   padding: 12px 16px; border-top: 1px solid var(--border); background: var(--bg-2);

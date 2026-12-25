@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=19';
-import { WebRTCMesh } from './webrtc.js?v=19';
-import { MusicPlayer } from './music-player.js?v=19';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=20';
+import { WebRTCMesh } from './webrtc.js?v=20';
+import { MusicPlayer } from './music-player.js?v=20';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -236,12 +236,39 @@ const escapeHtml = (s) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
-const linkify = (s) =>
-  escapeHtml(s).replace(/(https?:\/\/[^\s<"'`]+)/g, (url) => {
-    const clean = url.replace(/(&quot;|&#39;)+$/g, '');
-    const suffix = url.slice(clean.length);
-    return `<a href="${clean}" target="_blank" rel="noopener noreferrer">${clean}</a>${suffix}`;
-  });
+const linkify = (s) => {
+  const raw = String(s || '');
+  const re = /((?:https?:\/\/|(?:cakmadc|çakmadc):\/\/|www\.)[^\s<>"'`]+)/gi;
+  let out = '';
+  let lastIdx = 0;
+  let match;
+  while ((match = re.exec(raw)) !== null) {
+    if (match.index > lastIdx) {
+      out += escapeHtml(raw.slice(lastIdx, match.index));
+    }
+    let token = match[0];
+    let trailing = '';
+    while (token.length > 0 && /[.,;:!?)\]}]+$/.test(token)) {
+      const ch = token[token.length - 1];
+      if (ch === ')' && (token.match(/\(/g) || []).length >= (token.match(/\)/g) || []).length) break;
+      trailing = ch + trailing;
+      token = token.slice(0, -1);
+    }
+    if (token.length < 4) {
+      out += escapeHtml(match[0]);
+    } else {
+      const href = /^www\./i.test(token) ? `https://${token}` : token;
+      const safeHref = escapeHtml(href);
+      const safeLabel = escapeHtml(token);
+      out += `<a class="chat-link" href="${safeHref}" data-url="${safeHref}" target="_blank" rel="noopener noreferrer">${safeLabel}</a>${escapeHtml(trailing)}`;
+    }
+    lastIdx = re.lastIndex;
+  }
+  if (lastIdx < raw.length) {
+    out += escapeHtml(raw.slice(lastIdx));
+  }
+  return out;
+};
 
 const profile = loadJson(STORAGE_PROFILE, { name: '', avatar: '' });
 const rawSettings = loadJson(STORAGE_SETTINGS, DEFAULT_AUDIO_SETTINGS);
@@ -326,6 +353,8 @@ const state = {
   deafened: false,
   camOn: false,
   screenOn: false,
+  shareSystemAudio: true,
+  nativeSystemAudioRunning: false,
   speaking: false,
   micReady: false,
   localCamStream: null,
@@ -395,7 +424,7 @@ const els = {
   btnAddCh: $('btn-toggle-add-channel'), addChForm: $('add-channel-form'), addChIn: $('add-channel-input'),
   chList: $('channel-list'), voiceBar: $('voice-status-bar'), voicePing: $('voice-status-ping'),
   voiceChSub: $('voice-status-channel'), btnLeaveVoice: $('btn-disconnect-voice'),
-  btnCam: $('btn-camera'), btnScreen: $('btn-screen'),
+  btnCam: $('btn-camera'), btnScreen: $('btn-screen'), btnScreenAudio: $('btn-screen-audio'),
   sbProfBtn: $('sidebar-profile-btn'), sbAv: $('sidebar-avatar'), sbNick: $('sidebar-nick'), sbSub: $('sidebar-substatus'),
   btnMute: $('btn-mute'), btnDeafen: $('btn-deafen'), btnSettings: $('btn-settings'),
   headerChannelName: $('header-channel-name'),
@@ -490,15 +519,21 @@ function closeConfirmModal(answer = false) {
   }
 }
 
-function showToast(msg, variant = '') {
+function showToast(msg, variant = '', onClick = null) {
   const el = document.createElement('div');
-  el.className = `toast ${variant}`;
+  el.className = `toast ${variant}${onClick ? ' clickable' : ''}`;
   el.textContent = msg;
+  if (onClick) {
+    el.addEventListener('click', () => {
+      onClick();
+      el.remove();
+    });
+  }
   els.toast.appendChild(el);
   setTimeout(() => {
     el.classList.add('toast-leaving');
     setTimeout(() => el.remove(), 220);
-  }, 2500);
+  }, onClick ? 5000 : 2500);
 }
 
 const getActiveBase = () => SERVER_URL;
@@ -583,6 +618,11 @@ function updateControlsUI() {
   els.btnCam.classList.toggle('active-on', state.camOn);
   els.btnScreen.innerHTML = `${ICONS.screen} <span>${state.screenOn ? 'Yayını Durdur' : 'Ekran Paylaş'}</span>`;
   els.btnScreen.classList.toggle('active-on', state.screenOn);
+  if (els.btnScreenAudio) {
+    els.btnScreenAudio.classList.toggle('hidden', !state.screenOn);
+    els.btnScreenAudio.classList.toggle('active-on', state.screenOn && state.shareSystemAudio);
+    els.btnScreenAudio.textContent = state.shareSystemAudio ? '🔊 Sistem Sesi: Açık' : '🔇 Sistem Sesi: Kapalı';
+  }
 
   const isConnecting = voiceConn.status === 'connecting';
   const isDisconnecting = voiceConn.status === 'disconnecting';
@@ -1295,8 +1335,18 @@ function renderStreamStage() {
   }
 }
 
-function stopVideoRelaySender() {
+function stopSystemAudioCapture() {
   audioEngine.stopScreenAudioRelay();
+  if (state.nativeSystemAudioRunning) {
+    state.nativeSystemAudioRunning = false;
+    if (isTauri && tauriInvoke) {
+      tauriInvoke('stop_system_audio_capture').catch(() => {});
+    }
+  }
+}
+
+function stopVideoRelaySender() {
+  stopSystemAudioCapture();
   if (videoRelayTimer) {
     clearInterval(videoRelayTimer);
     videoRelayTimer = null;
@@ -1325,15 +1375,34 @@ function syncVideoRelaySender() {
     return;
   }
 
-  // Relay screen share system audio (CDS1) over WebSocket for CGNAT viewers whenever anyone is watching!
-  if (state.screenOn && state.localScreenStream && state.localScreenStream.getAudioTracks().length > 0) {
-    audioEngine.startScreenAudioRelay(state.localScreenStream, (buf) => {
-      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 196608) {
-        ws.send(buf);
+  // Relay screen share system audio (CDS1) over WebSocket whenever anyone is watching!
+  if (state.screenOn && state.shareSystemAudio) {
+    if (isTauri && tauriInvoke) {
+      // Native Windows WASAPI Loopback: works on BOTH Window Share and Entire Screen Share!
+      audioEngine.stopScreenAudioRelay();
+      if (!state.nativeSystemAudioRunning) {
+        state.nativeSystemAudioRunning = true;
+        tauriInvoke('start_system_audio_capture').catch(() => {
+          state.nativeSystemAudioRunning = false;
+          // Fallback to WebView2 getDisplayMedia audio track if WASAPI failed
+          if (state.localScreenStream && state.localScreenStream.getAudioTracks().length > 0) {
+            audioEngine.startScreenAudioRelay(state.localScreenStream, (buf) => {
+              if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 196608) ws.send(buf);
+            });
+          }
+        });
       }
-    });
+    } else if (state.localScreenStream && state.localScreenStream.getAudioTracks().length > 0) {
+      audioEngine.startScreenAudioRelay(state.localScreenStream, (buf) => {
+        if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 196608) {
+          ws.send(buf);
+        }
+      });
+    } else {
+      stopSystemAudioCapture();
+    }
   } else {
-    audioEngine.stopScreenAudioRelay();
+    stopSystemAudioCapture();
   }
 
   if (!relayCapVideo) {
@@ -1848,8 +1917,7 @@ function handleIncomingBinary(ab) {
 
   if (isScreenAudio) {
     if (state.watchingPeerId !== peerId || 9 + idLen > ab.byteLength) return;
-    // If direct P2P WebRTC screen audio is already flowing, skip relay frames to prevent double audio!
-    if (peer.p2pAudioFlowing && peer.screenAudioStream) return;
+    // Always prioritize CDS1 (native WASAPI / relay) and mute direct WebRTC track to prevent silent WebView2 tracks or double audio!
     audioEngine.setDirectStreamMuted(peerId, true);
     const sr = new DataView(ab).getUint32(5 + idLen, true);
     const off = 9 + idLen;
@@ -3200,7 +3268,7 @@ async function toggleScreenShare() {
         renderAll();
       };
     }
-    const hasAudio = state.localScreenStream.getAudioTracks().length > 0;
+    const hasAudio = isTauri ? state.shareSystemAudio : state.localScreenStream.getAudioTracks().length > 0;
     state.screenOn = true;
     const me = state.members.get(state.selfId);
     if (me) me.screenOn = true;
@@ -3213,15 +3281,15 @@ async function toggleScreenShare() {
     renderMembers();
     showToast(
       hasAudio
-        ? 'Ekran paylaşımı (sesli) başladı — arkadaşların soldan tıklayıp izleyebilir!'
-        : 'Ekran paylaşımı başladı (ses seçilmedi — sistem sesi için paylaşım ekranında "Sesi paylaş"ı aç)',
+        ? 'Ekran paylaşımı (sistem sesi açık) başladı — arkadaşların soldan tıklayıp izleyebilir!'
+        : 'Ekran paylaşımı başladı (sistem sesi kapalı — alttaki Sistem Sesi butonundan açabilirsin)',
       'success'
     );
   } catch {}
 }
 
 function stopScreenShare() {
-  audioEngine.stopScreenAudioRelay();
+  stopSystemAudioCapture();
   if (state.localScreenStream) {
     state.localScreenStream.getTracks().forEach((t) => t.stop());
     state.localScreenStream = null;
@@ -3336,11 +3404,48 @@ async function copyText(text, successMsg) {
   }
 }
 
+async function downloadAttachmentFile(url, filename) {
+  if (!url) return;
+  const safeName = filename || 'dosya';
+  if (isTauri && tauriInvoke) {
+    showToast(`İndiriliyor: ${safeName}...`);
+    try {
+      const savedPath = await tauriInvoke('download_file', { url, filename: safeName });
+      const shortName = savedPath.split(/[\\/]/).pop() || safeName;
+      showToast(`İndirildi: İndirilenler\\${shortName} (Klasörde görmek için tıkla)`, 'success', () => {
+        tauriInvoke('reveal_in_folder', { path: savedPath }).catch(() => {});
+      });
+    } catch (err) {
+      showToast(`İndirilemedi: ${err}`, 'error');
+    }
+    return;
+  }
+  try {
+    showToast(`İndiriliyor: ${safeName}...`);
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const blob = await res.blob();
+    const blobUrl = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = blobUrl;
+    a.download = safeName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 10000);
+    showToast(`İndirildi: ${safeName}`, 'success');
+  } catch {
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }
+}
+
 function openLightbox(src, name, dlUrl) {
   els.lightboxImg.src = src;
   els.lightboxName.textContent = name || 'Resim';
   els.lightboxDl.href = dlUrl || src;
   els.lightboxDl.download = name || 'resim';
+  els.lightboxDl.dataset.dlUrl = dlUrl || src;
+  els.lightboxDl.dataset.dlName = name || 'resim.png';
   els.lightbox.classList.remove('hidden');
 }
 
@@ -3767,7 +3872,14 @@ function buildChatRow(msg, isLive = false) {
             <span class="chat-file-name" title="${escapeHtml(att.name)}">${escapeHtml(att.name)}</span>
             <span class="chat-file-size">${formatFileSize(att.size)}</span>
           </div>
-          <a class="chat-file-dl" href="${escapeHtml(dlUrl)}" download="${escapeHtml(att.name)}" target="_blank" rel="noopener noreferrer">İndir</a>`;
+          <a class="chat-file-dl" href="${escapeHtml(dlUrl)}" download="${escapeHtml(att.name)}">İndir</a>`;
+        const dlLink = card.querySelector('.chat-file-dl');
+        if (dlLink) {
+          dlLink.addEventListener('click', (e) => {
+            e.preventDefault();
+            downloadAttachmentFile(dlUrl, att.name || 'dosya');
+          });
+        }
         body.appendChild(card);
       }
     }
@@ -4206,6 +4318,18 @@ async function initDesktop() {
     tauriListen('global-ptt', (ev) => audioEngine.setExternalPttPressed(Boolean(ev.payload)));
     tauriListen('deep-link-invite', (ev) => handleIncomingInviteCode(ev.payload));
     tauriListen('window-visibility', (ev) => setAppHidden(!ev.payload));
+    tauriListen('system-audio-frame', (ev) => {
+      if (!state.screenOn || !state.shareSystemAudio || state.streamWatcherCount <= 0) return;
+      if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount >= 196608) return;
+      const b64 = typeof ev.payload === 'string' ? ev.payload : '';
+      if (!b64) return;
+      try {
+        const binStr = atob(b64);
+        const bytes = new Uint8Array(binStr.length);
+        for (let i = 0; i < binStr.length; i++) bytes[i] = binStr.charCodeAt(i);
+        ws.send(bytes.buffer);
+      } catch {}
+    });
   }
   await tauriInvoke('set_close_to_tray', { enabled: audioEngine.settings.closeToTray !== false }).catch(() => {});
   await syncGlobalShortcutsToDesktop();
@@ -4460,6 +4584,20 @@ function bindEvents() {
   els.btnDeafen.addEventListener('click', toggleDeafen);
   els.btnCam.addEventListener('click', toggleCamera);
   els.btnScreen.addEventListener('click', toggleScreenShare);
+  if (els.btnScreenAudio) {
+    els.btnScreenAudio.addEventListener('click', () => {
+      state.shareSystemAudio = !state.shareSystemAudio;
+      updateControlsUI();
+      syncVideoRelaySender();
+      showToast(state.shareSystemAudio ? 'Yayın sistem sesi açıldı' : 'Yayın sistem sesi kapatıldı');
+    });
+  }
+  els.lightboxDl.addEventListener('click', (e) => {
+    e.preventDefault();
+    const u = els.lightboxDl.dataset.dlUrl || els.lightboxDl.href;
+    const n = els.lightboxDl.dataset.dlName || els.lightboxDl.download || 'resim.png';
+    downloadAttachmentFile(u, n);
+  });
 
   els.streamChatToggleBtn.addEventListener('click', () => {
     state.streamShowChat = !state.streamShowChat;
@@ -4564,6 +4702,24 @@ function bindEvents() {
     const files = Array.from(e.dataTransfer?.files || []);
     for (const f of files.slice(0, 5)) {
       await uploadAndSendFile(f);
+    }
+  });
+
+  els.chatMsgs.addEventListener('click', (e) => {
+    const link = e.target?.closest?.('a.chat-link');
+    if (!link) return;
+    const url = (link.dataset.url || link.getAttribute('href') || '').trim();
+    if (!url) return;
+    if (/^(?:cakmadc|çakmadc):\/\//i.test(url) || /\/(?:davet|invite)\/[a-zA-Z0-9_-]{4,32}/i.test(url)) {
+      e.preventDefault();
+      handleIncomingInviteCode(url);
+      return;
+    }
+    if (isTauri && tauriInvoke && /^https?:\/\//i.test(url)) {
+      e.preventDefault();
+      tauriInvoke('open_external_url', { url }).catch(() => {
+        showToast('Bağlantı varsayılan tarayıcıda açılamadı', 'error');
+      });
     }
   });
 
@@ -5053,20 +5209,26 @@ async function checkForAppUpdate(manual = false) {
   if (manual && btnCheck) btnCheck.disabled = true;
 
   try {
-    const res = await fetch(UPDATE_API_URL, {
-      headers: { Accept: 'application/vnd.github+json' },
-      cache: 'no-store',
-    });
-    if (res.status === 404) {
-      if (statusEl) statusEl.textContent = `Güncel sürüm (v${currentAppVersion})`;
-      if (manual) showToast('Henüz yeni bir sürüm yayınlanmamış', 'success');
-      return;
+    let rel = null;
+    if (isTauri && tauriInvoke) {
+      const rawJson = await tauriInvoke('check_latest_release');
+      rel = JSON.parse(rawJson);
+    } else {
+      const res = await fetch(UPDATE_API_URL, {
+        headers: { Accept: 'application/vnd.github+json' },
+        cache: 'no-store',
+      });
+      if (res.status === 404) {
+        if (statusEl) statusEl.textContent = `Güncel sürüm (v${currentAppVersion})`;
+        if (manual) showToast('Henüz yeni bir sürüm yayınlanmamış', 'success');
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      rel = await res.json();
     }
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const rel = await res.json();
-    const remoteTag = String(rel.tag_name || '').trim();
+    const remoteTag = String(rel?.tag_name || '').trim();
     const remoteVer = remoteTag.replace(/^v/i, '');
-    const assets = Array.isArray(rel.assets) ? rel.assets : [];
+    const assets = Array.isArray(rel?.assets) ? rel.assets : [];
     const exeAsset =
       assets.find((a) => /^cakmadc\.exe$/i.test(a.name || '')) ||
       assets.find((a) => /\.exe$/i.test(a.name || ''));
@@ -5101,8 +5263,9 @@ async function checkForAppUpdate(manual = false) {
     }
   } catch (err) {
     if (manual) {
-      if (statusEl) statusEl.textContent = 'Güncelleme kontrolü başarısız oldu.';
-      showToast('Güncelleme kontrol edilemedi', 'error');
+      const msg = String(err?.message || err || 'Bağlantı hatası');
+      if (statusEl) statusEl.textContent = `Güncelleme kontrolü başarısız: ${msg}`;
+      showToast(`Güncelleme kontrol edilemedi: ${msg}`, 'error');
     }
   } finally {
     if (btnCheck) btnCheck.disabled = false;
