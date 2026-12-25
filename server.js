@@ -52,6 +52,18 @@ function extractBearerToken(req) {
   return String(req.headers['x-session-token'] || req.query.token || '').trim();
 }
 
+function detectMentionForUser(text, userName, replyAuthorId, targetUserId) {
+  if (replyAuthorId && targetUserId && replyAuthorId === targetUserId) return true;
+  if (!text || typeof text !== 'string') return false;
+  const lower = text.toLocaleLowerCase('tr-TR');
+  if (/(?:^|\s)@(?:herkes|everyone)(?=$|[\s.,!?:;'"()\]])/i.test(lower)) return true;
+  const cleanName = String(userName || '').trim().toLocaleLowerCase('tr-TR');
+  if (!cleanName) return false;
+  const escaped = cleanName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const re = new RegExp(`(?:^|\\s)@${escaped}(?=$|[\\s.,!?:;'"()\\]])`, 'i');
+  return re.test(lower);
+}
+
 function serializeMember(m) {
   return {
     id: m.id,
@@ -1310,10 +1322,54 @@ function createSeseGelServer(options = {}) {
             replyToId,
             ts: Date.now(),
           });
-          if (saved) broadcastRoom(currentServerId, { type: 'chat', serverId: currentServerId, ...saved }, null, true);
+          if (saved) {
+            broadcastRoom(currentServerId, { type: 'chat', serverId: currentServerId, ...saved }, null, true);
+            // Cross-server okunmamış rozeti & @etiket bildirimi: bu sunucunun tüm çevrimiçi üyelerine gönder
+            try {
+              const srvMeta = store.getServer(currentServerId);
+              const chMeta = auth.channel;
+              const srvMembers = store.getServerMembers(currentServerId);
+              const replyAuthorId = saved.replyTo?.from || null;
+              for (const sm of srvMembers) {
+                if (sm.id === selfUser.id) continue;
+                const targetConn = liveUsers.get(sm.id);
+                if (!targetConn || targetConn.ws.readyState !== 1) continue;
+                const isMention = detectMentionForUser(text, sm.name, replyAuthorId, sm.id);
+                sendJson(targetConn.ws, {
+                  type: 'unread-ping',
+                  serverId: currentServerId,
+                  serverName: srvMeta?.name || 'ÇakmaDC',
+                  channelId: chId,
+                  channelName: chMeta?.name || chId,
+                  messageId: saved.id,
+                  from: selfUser.id,
+                  authorName: selfUser.name,
+                  text: text.slice(0, 180),
+                  hasAttachment: Boolean(saved.attachment),
+                  isMention,
+                });
+              }
+            } catch {}
+          }
         } catch {
           sendJson(ws, { type: 'error', message: 'Mesaj veritabanına kaydedilemedi.' });
         }
+      } else if (data.type === 'typing') {
+        if (!checkRateLimit(`typ:${selfUser.id}`, 25, 10_000)) return;
+        const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
+        broadcastRoom(
+          currentServerId,
+          {
+            type: 'typing',
+            serverId: currentServerId,
+            channelId: chId,
+            userId: selfUser.id,
+            name: selfUser.name,
+            active: data.active !== false,
+          },
+          selfUser.id,
+          true
+        );
       } else if (data.type === 'toggle-reaction') {
         if (!checkRateLimit(`react:${selfUser.id}`, 25, 5_000)) {
           sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı tepki ekliyorsun.' });

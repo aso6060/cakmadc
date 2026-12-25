@@ -19,6 +19,7 @@ export const DEFAULT_AUDIO_SETTINGS = {
   soundEffects: true,
   sfxVolume: 100,
   chatSounds: true,
+  desktopNotifyMode: 'mentions',
   joinMuted: false,
   closeToTray: true,
   keybinds: {
@@ -1326,6 +1327,7 @@ export class AudioEngine {
         else if (type === 'ptt-on') beep(780, 0, 0.045, 0.07);
         else if (type === 'ptt-off') beep(520, 0, 0.045, 0.06);
         else if (type === 'chat') { beep(660, 0, 0.055, 0.09); beep(880, 0.05, 0.095, 0.085); }
+        else if (type === 'mention') { beep(783.99, 0, 0.075, 0.14); beep(1046.5, 0.065, 0.13, 0.13); }
         else if (type === 'click') beep(600, 0, 0.035, 0.055);
       };
 

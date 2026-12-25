@@ -239,6 +239,48 @@ const escapeHtml = (s) =>
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+const formatMentionsInEscaped = (escapedText) => {
+  if (!escapedText || !escapedText.includes('@')) return escapedText;
+  const selfLower = String(profile?.name || '').trim().toLocaleLowerCase('tr-TR');
+  const names = new Map();
+  names.set('herkes', { label: 'herkes', isSelf: true });
+  names.set('everyone', { label: 'everyone', isSelf: true });
+  if (selfLower) names.set(selfLower, { label: profile.name.trim(), isSelf: true });
+  if (typeof state !== 'undefined') {
+    for (const m of state.registeredMembers?.values?.() || []) {
+      const k = String(m?.name || '').trim().toLocaleLowerCase('tr-TR');
+      if (k && !names.has(k)) names.set(k, { label: m.name.trim(), isSelf: k === selfLower });
+    }
+    for (const m of state.members?.values?.() || []) {
+      const k = String(m?.name || '').trim().toLocaleLowerCase('tr-TR');
+      if (k && !names.has(k)) names.set(k, { label: m.name.trim(), isSelf: k === selfLower });
+    }
+  }
+  const sortedKeys = Array.from(names.keys()).sort((a, b) => b.length - a.length);
+  if (sortedKeys.length === 0) return escapedText;
+  const escapedAlts = sortedKeys.map((k) => escapeHtml(k).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+  const re = new RegExp(`(^|[\\s(])@(${escapedAlts})(?=$|[\\s.,!?:;'"()\\]])`, 'gi');
+  return escapedText.replace(re, (full, lead, matched) => {
+    const key = matched.toLocaleLowerCase('tr-TR');
+    const info = names.get(key);
+    const cls = info?.isSelf ? 'chat-mention is-self' : 'chat-mention';
+    return `${lead}<span class="${cls}">@${matched}</span>`;
+  });
+};
+
+const isMessageMentioningSelf = (msg) => {
+  if (!msg) return false;
+  if (msg.replyTo && msg.replyTo.from && msg.replyTo.from === state.selfId && msg.from !== state.selfId) return true;
+  const raw = String(msg.text || '');
+  if (!raw.includes('@')) return false;
+  const lower = raw.toLocaleLowerCase('tr-TR');
+  if (/(?:^|\s)@(?:herkes|everyone)(?=$|[\s.,!?:;'"()\]])/i.test(lower)) return true;
+  const selfLower = String(profile?.name || '').trim().toLocaleLowerCase('tr-TR');
+  if (!selfLower) return false;
+  const esc = selfLower.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`(?:^|\\s)@${esc}(?=$|[\\s.,!?:;'"()\\]])`, 'i').test(lower);
+};
+
 const linkify = (s) => {
   const raw = String(s || '');
   const re = /((?:https?:\/\/|(?:cakmadc|çakmadc):\/\/|www\.)[^\s<>"'`]+)/gi;
@@ -247,7 +289,7 @@ const linkify = (s) => {
   let match;
   while ((match = re.exec(raw)) !== null) {
     if (match.index > lastIdx) {
-      out += escapeHtml(raw.slice(lastIdx, match.index));
+      out += formatMentionsInEscaped(escapeHtml(raw.slice(lastIdx, match.index)));
     }
     let token = match[0];
     let trailing = '';
@@ -258,7 +300,7 @@ const linkify = (s) => {
       token = token.slice(0, -1);
     }
     if (token.length < 4) {
-      out += escapeHtml(match[0]);
+      out += formatMentionsInEscaped(escapeHtml(match[0]));
     } else {
       const href = /^www\./i.test(token) ? `https://${token}` : token;
       const safeHref = escapeHtml(href);
@@ -268,7 +310,7 @@ const linkify = (s) => {
     lastIdx = re.lastIndex;
   }
   if (lastIdx < raw.length) {
-    out += escapeHtml(raw.slice(lastIdx));
+    out += formatMentionsInEscaped(escapeHtml(raw.slice(lastIdx)));
   }
   return out;
 };
@@ -424,6 +466,13 @@ const state = {
   hasMoreHistory: false,
   loadingOlderHistory: false,
   appHidden: false,
+  windowFocused: typeof document !== 'undefined' ? !document.hidden : true,
+  unreadByChannel: new Map(), // "serverId:channelId" -> { count, mentions }
+  mutedServers: new Set(loadJson('cakmadc_muted_servers_v1', [])),
+  typingUsers: new Map(), // "serverId:channelId:userId" -> { serverId, channelId, name, timer }
+  mentionActiveIdx: 0,
+  mentionStartPos: -1,
+  mentionItems: [],
   uploadingFile: false,
   ctxTargetPeer: null,
   ctxHighlightEl: null,
@@ -448,7 +497,7 @@ const els = {
   ctxVolVal: $('ctx-vol-val'), ctxVolSlider: $('ctx-vol-slider'),
   ctxMuteBtn: $('ctx-mute-btn'), ctxResetBtn: $('ctx-reset-btn'), ctxBoostBtn: $('ctx-boost-btn'),
   ctxWatchBtn: $('ctx-watch-btn'), ctxKickBtn: $('ctx-kick-btn'),
-  gCtxMenu: $('group-ctx-menu'), gCtxCopy: $('gctx-copy-btn'), gCtxIcon: $('gctx-icon-btn'),
+  gCtxMenu: $('group-ctx-menu'), gCtxCopy: $('gctx-copy-btn'), gCtxMute: $('gctx-mute-btn'), gCtxIcon: $('gctx-icon-btn'),
   gCtxRemove: $('gctx-remove-btn'), gCtxIconIn: $('gctx-icon-input'),
   sCtxMenu: $('stream-ctx-menu'), sCtxTitle: $('sctx-title'), sCtxVolVal: $('sctx-vol-val'),
   sCtxVolSlider: $('sctx-vol-slider'), sCtxMuteBtn: $('sctx-mute-btn'),
@@ -512,6 +561,7 @@ const els = {
   musicSearchClose: $('music-search-close'), musicSearchList: $('music-search-list'),
   chatDropWrap: $('chat-drop-wrap'), chatDropOverlay: $('chat-drop-overlay'),
   chatMsgs: $('chat-messages'), chatForm: $('chat-form'), chatIn: $('chat-input'),
+  chatTypingBar: $('chat-typing-bar'), mentionPicker: $('mention-picker'),
   chatFileBtn: $('chat-file-btn'), chatFileIn: $('chat-file-input'),
   chatEmojiBtn: $('chat-emoji-btn'), emojiPicker: $('emoji-picker'),
   emojiSearchIn: $('emoji-search-input'), emojiCatBar: $('emoji-cat-bar'), emojiGridWrap: $('emoji-grid-wrap'),
@@ -540,6 +590,7 @@ const els = {
   valSfxVol: $('val-sfx-vol'), sfxVolWrap: $('sfx-vol-wrap'), setBitrate: $('set-bitrate'),
   setVidDev: $('set-video-device'), setVidQ: $('set-video-quality'), setScreenQ: $('set-screen-quality'),
   vidPrev: $('settings-video-preview'), vidPh: $('settings-video-placeholder'), btnVidPrev: $('btn-video-preview'),
+  setNotifyMode: $('set-notify-mode'),
   setChatSounds: $('set-chat-sounds'), setJoinMuted: $('set-join-muted'),
   rowCloseToTray: $('row-close-to-tray'), setCloseToTray: $('set-close-to-tray'),
   settingsUserIdLabel: $('settings-userid-label'), btnLogout: $('btn-logout'),
@@ -758,13 +809,285 @@ function updatePingUI() {
   els.pingPill.classList.add(ms <= 90 ? 'good' : ms <= 165 ? 'mid' : 'bad');
 }
 
+// ===================== AŞAMA 1: OKUNMAMIŞ ROZETİ, BİLDİRİM & YAZIYOR =====================
+function getServerUnreadSummary(serverId) {
+  let count = 0;
+  let mentions = 0;
+  const prefix = `${serverId}:`;
+  for (const [k, v] of state.unreadByChannel.entries()) {
+    if (k.startsWith(prefix)) {
+      count += v.count || 0;
+      mentions += v.mentions || 0;
+    }
+  }
+  return { count, mentions };
+}
+
+function clearChannelUnread(serverId, channelId) {
+  if (!serverId || !channelId) return;
+  const key = `${serverId}:${channelId}`;
+  if (state.unreadByChannel.delete(key)) {
+    renderGroupRail();
+    renderTextChannels();
+  }
+}
+
+function saveMutedServers() {
+  saveJson('cakmadc_muted_servers_v1', Array.from(state.mutedServers));
+}
+
+function renderTypingBar() {
+  if (!els.chatTypingBar) return;
+  const activeNames = [];
+  for (const entry of state.typingUsers.values()) {
+    if (entry.serverId === state.groupId && entry.channelId === state.activeTextChannelId) {
+      activeNames.push(entry.name);
+    }
+  }
+  if (activeNames.length === 0) {
+    els.chatTypingBar.classList.add('hidden');
+    els.chatTypingBar.innerHTML = '';
+    return;
+  }
+  let text;
+  if (activeNames.length === 1) text = `${activeNames[0]} yazıyor...`;
+  else if (activeNames.length === 2) text = `${activeNames[0]} ve ${activeNames[1]} yazıyor...`;
+  else text = `${activeNames.length} kişi yazıyor...`;
+  els.chatTypingBar.innerHTML = `<span class="typing-dots"><i></i><i></i><i></i></span><span>${escapeHtml(text)}</span>`;
+  els.chatTypingBar.classList.remove('hidden');
+}
+
+function handleRemoteTyping(msg) {
+  if (!msg.serverId || !msg.channelId || !msg.userId || msg.userId === state.selfId) return;
+  const key = `${msg.serverId}:${msg.channelId}:${msg.userId}`;
+  const prev = state.typingUsers.get(key);
+  if (prev?.timer) clearTimeout(prev.timer);
+  if (!msg.active) {
+    state.typingUsers.delete(key);
+    renderTypingBar();
+    return;
+  }
+  const timer = setTimeout(() => {
+    state.typingUsers.delete(key);
+    renderTypingBar();
+  }, 4500);
+  state.typingUsers.set(key, {
+    serverId: msg.serverId,
+    channelId: msg.channelId,
+    name: msg.name || 'Biri',
+    timer,
+  });
+  renderTypingBar();
+}
+
+let lastTypingSentAt = 0;
+let localTypingStopTimer = null;
+function emitTypingSignal(active) {
+  if (!state.connectedServer || !state.groupId || !state.activeTextChannelId) return;
+  if (active) {
+    const now = Date.now();
+    if (now - lastTypingSentAt >= 2400) {
+      lastTypingSentAt = now;
+      wsSend({ type: 'typing', channelId: state.activeTextChannelId, active: true });
+    }
+    clearTimeout(localTypingStopTimer);
+    localTypingStopTimer = setTimeout(() => {
+      lastTypingSentAt = 0;
+      wsSend({ type: 'typing', channelId: state.activeTextChannelId, active: false });
+    }, 3200);
+  } else {
+    clearTimeout(localTypingStopTimer);
+    localTypingStopTimer = null;
+    if (lastTypingSentAt > 0) {
+      lastTypingSentAt = 0;
+      wsSend({ type: 'typing', channelId: state.activeTextChannelId, active: false });
+    }
+  }
+}
+
+function jumpToServerChannel(serverId, channelId) {
+  if (!serverId) return;
+  if (serverId === state.groupId) {
+    if (channelId && channelId !== state.activeTextChannelId) {
+      wsSend({ type: 'open-text-channel', channelId });
+    }
+    clearChannelUnread(serverId, channelId || state.activeTextChannelId);
+  } else {
+    wsSend({ type: 'open-server', serverId, textChannelId: channelId || 'genel' });
+  }
+}
+
+let notifPermAsked = false;
+function maybeRequestWebNotifPermission() {
+  if (notifPermAsked || typeof Notification === 'undefined') return;
+  if (Notification.permission === 'default') {
+    notifPermAsked = true;
+    try { Notification.requestPermission().catch(() => {}); } catch {}
+  }
+}
+
+function triggerDesktopNotification({ title, body, serverId, channelId }) {
+  if (isTauri) {
+    tauriInvoke('flash_taskbar').catch(() => {});
+  }
+  if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+    try {
+      const n = new Notification(title, { body, silent: true });
+      n.onclick = () => {
+        if (isTauri) tauriInvoke('bring_window_to_front').catch(() => {});
+        else window.focus();
+        jumpToServerChannel(serverId, channelId);
+        try { n.close(); } catch {}
+      };
+      return;
+    } catch {}
+  }
+  if (isTauri) {
+    tauriInvoke('show_native_notification', { title, body }).catch(() => {});
+  }
+}
+
+function handleUnreadPing(msg) {
+  if (!msg || !msg.serverId || !msg.channelId || msg.from === state.selfId) return;
+  const muted = state.mutedServers.has(msg.serverId);
+  const isViewingHere =
+    state.windowFocused &&
+    !state.appHidden &&
+    !document.hidden &&
+    msg.serverId === state.groupId &&
+    msg.channelId === state.activeTextChannelId;
+
+  if (!isViewingHere) {
+    const key = `${msg.serverId}:${msg.channelId}`;
+    const prev = state.unreadByChannel.get(key) || { count: 0, mentions: 0 };
+    prev.count += 1;
+    if (msg.isMention) prev.mentions += 1;
+    state.unreadByChannel.set(key, prev);
+    renderGroupRail();
+    if (msg.serverId === state.groupId) renderTextChannels();
+  }
+
+  if (muted) return;
+  const notifyMode = audioEngine.settings.desktopNotifyMode || 'mentions';
+  const shouldDesktopNotify = !isViewingHere && (notifyMode === 'all' || (notifyMode === 'mentions' && Boolean(msg.isMention)));
+
+  if (msg.isMention && !isViewingHere) {
+    audioEngine.playSound('mention');
+  } else if (shouldDesktopNotify) {
+    audioEngine.playSound('chat');
+  }
+
+  if (shouldDesktopNotify) {
+    const title = msg.isMention
+      ? `${msg.authorName} seni etiketledi (${msg.serverName} #${msg.channelName})`
+      : `${msg.authorName} • ${msg.serverName} #${msg.channelName}`;
+    const body = msg.text || (msg.hasAttachment ? 'Dosya gönderdi' : 'Yeni mesaj');
+    triggerDesktopNotification({ title, body, serverId: msg.serverId, channelId: msg.channelId });
+  }
+}
+
+function closeMentionPicker() {
+  state.mentionStartPos = -1;
+  state.mentionItems = [];
+  state.mentionActiveIdx = 0;
+  if (els.mentionPicker) {
+    els.mentionPicker.classList.add('hidden');
+    els.mentionPicker.innerHTML = '';
+  }
+}
+
+function insertMentionOption(opt) {
+  if (!opt || state.mentionStartPos < 0) return;
+  const val = els.chatIn.value;
+  const caret = els.chatIn.selectionStart ?? val.length;
+  const before = val.slice(0, state.mentionStartPos);
+  const after = val.slice(caret);
+  const inserted = `@${opt.insertName} `;
+  els.chatIn.value = before + inserted + after;
+  const nextPos = before.length + inserted.length;
+  els.chatIn.setSelectionRange(nextPos, nextPos);
+  els.chatIn.focus();
+  closeMentionPicker();
+}
+
+function renderMentionPicker() {
+  if (!els.mentionPicker) return;
+  if (!state.mentionItems.length) {
+    closeMentionPicker();
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  state.mentionItems.forEach((opt, idx) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = `mention-opt${idx === state.mentionActiveIdx ? ' active' : ''}`;
+    btn.innerHTML = `
+      <span class="mention-opt-left">
+        <strong>@${escapeHtml(opt.insertName)}</strong>
+      </span>
+      <span class="mention-opt-sub">${escapeHtml(opt.sub || '')}</span>`;
+    btn.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      insertMentionOption(opt);
+    });
+    frag.appendChild(btn);
+  });
+  els.mentionPicker.replaceChildren(frag);
+  els.mentionPicker.classList.remove('hidden');
+}
+
+function updateMentionPickerFromInput() {
+  if (!els.mentionPicker || !els.chatIn) return;
+  const val = els.chatIn.value;
+  const caret = els.chatIn.selectionStart ?? val.length;
+  const beforeCaret = val.slice(0, caret);
+  const m = beforeCaret.match(/(^|\s)@([^\s@]{0,24})$/);
+  if (!m) {
+    if (state.mentionStartPos !== -1) closeMentionPicker();
+    return;
+  }
+  const query = m[2].toLocaleLowerCase('tr-TR');
+  state.mentionStartPos = caret - m[2].length - 1;
+
+  const candidates = [];
+  const seen = new Set();
+  if ('herkes'.includes(query) || 'everyone'.includes(query)) {
+    candidates.push({ insertName: 'herkes', sub: 'Sunucudaki herkesi etiketle' });
+  }
+  // Çevrimiçi üyeler önce, ardından çevrimdışı üyeler
+  const allMembers = [];
+  for (const mem of state.members.values()) {
+    if (mem.id === state.selfId) continue;
+    allMembers.push({ name: mem.name, online: true });
+    seen.add(mem.id);
+  }
+  for (const rm of state.registeredMembers.values()) {
+    if (rm.id === state.selfId || seen.has(rm.id)) continue;
+    allMembers.push({ name: rm.name, online: Boolean(rm.online) });
+    seen.add(rm.id);
+  }
+  for (const item of allMembers) {
+    const nm = String(item.name || '').trim();
+    if (!nm) continue;
+    if (!query || nm.toLocaleLowerCase('tr-TR').includes(query)) {
+      candidates.push({ insertName: nm, sub: item.online ? 'Çevrimiçi' : 'Çevrimdışı' });
+    }
+    if (candidates.length >= 8) break;
+  }
+  state.mentionItems = candidates;
+  state.mentionActiveIdx = Math.min(state.mentionActiveIdx, Math.max(0, candidates.length - 1));
+  renderMentionPicker();
+}
+
 // ===================== FAR-LEFT CIRCULAR SERVER RAIL =====================
 function renderGroupRail() {
   els.groupRailList.innerHTML = '';
 
   for (const srv of state.servers) {
+    const isMutedSrv = state.mutedServers.has(srv.id);
+    const unread = getServerUnreadSummary(srv.id);
     const wrap = document.createElement('div');
-    wrap.className = `rail-item-wrap${srv.id === state.groupId ? ' active' : ''}`;
+    wrap.className = `rail-item-wrap${srv.id === state.groupId ? ' active' : ''}${!isMutedSrv && unread.count > 0 ? ' has-unread' : ''}${isMutedSrv ? ' is-muted' : ''}`;
     wrap.dataset.serverId = srv.id;
 
     const pill = document.createElement('span');
@@ -902,6 +1225,18 @@ function renderGroupRail() {
     btn.addEventListener('contextmenu', (e) => openGroupContextMenu(e, srv, btn));
 
     wrap.append(pill, btn);
+    if (isMutedSrv) {
+      const md = document.createElement('span');
+      md.className = 'rail-muted-dot';
+      md.textContent = '×';
+      md.title = 'Bildirimler sessize alındı';
+      wrap.appendChild(md);
+    } else if (unread.mentions > 0) {
+      const badge = document.createElement('span');
+      badge.className = 'rail-badge';
+      badge.textContent = unread.mentions > 99 ? '99+' : String(unread.mentions);
+      wrap.appendChild(badge);
+    }
     els.groupRailList.appendChild(wrap);
   }
 }
@@ -997,6 +1332,9 @@ function openGroupContextMenu(e, srv, highlightEl = null) {
   }
 
   const isOwn = Boolean(srv.isOwner);
+  if (els.gCtxMute) {
+    els.gCtxMute.textContent = state.mutedServers.has(srv.id) ? 'Bildirimleri Aç' : 'Bildirimleri Sessize Al';
+  }
   els.gCtxIcon.classList.toggle('hidden', !isOwn);
   els.gCtxRemove.classList.remove('hidden');
   els.gCtxRemove.textContent = isOwn ? 'Sunucuyu Sil' : 'Sunucudan Ayrıl';
@@ -2234,14 +2572,25 @@ function renderTextChannels() {
 
   for (const ch of state.textChannels) {
     const active = state.activeTextChannelId === ch.id;
+    const chUnread = state.unreadByChannel.get(`${state.groupId}:${ch.id}`);
+    const hasUnread = !active && chUnread && chUnread.count > 0 && !state.mutedServers.has(state.groupId);
     const row = document.createElement('div');
-    row.className = `channel-row${active ? ' active' : ''}`;
+    row.className = `channel-row${active ? ' active' : ''}${hasUnread ? ' has-unread' : ''}`;
     row.innerHTML = `
       <div class="channel-row-left">
         <span class="channel-speaker" style="font-weight:800;font-size:15px;">#</span>
         <span class="channel-title">${escapeHtml(ch.name)}</span>
       </div>
       <div class="channel-row-right"></div>`;
+
+    const rightBox = row.querySelector('.channel-row-right');
+    if (hasUnread) {
+      const ub = document.createElement('span');
+      ub.className = `channel-unread-badge${chUnread.mentions > 0 ? ' is-mention' : ''}`;
+      const num = chUnread.mentions > 0 ? chUnread.mentions : chUnread.count;
+      ub.textContent = num > 99 ? '99+' : String(num);
+      rightBox.appendChild(ub);
+    }
 
     if (state.isOwner && !ch.locked) {
       const del = document.createElement('button');
@@ -2258,7 +2607,7 @@ function renderTextChannels() {
         });
         if (ok) wsSend({ type: 'delete-channel', channelId: ch.id });
       });
-      row.querySelector('.channel-row-right').appendChild(del);
+      rightBox.appendChild(del);
     }
 
     row.addEventListener('click', () => {
@@ -3429,6 +3778,8 @@ function openWs() {
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
       if (Array.isArray(msg.savedMessages)) state.savedMessages = msg.savedMessages;
       clearReplyTarget();
+      clearChannelUnread(state.groupId, state.activeTextChannelId);
+      renderTypingBar();
       els.pinnedPopover.classList.add('hidden');
 
       showScreen('server');
@@ -3456,6 +3807,8 @@ function openWs() {
 
       syncProfileUI(false);
       updateControlsUI();
+      clearChannelUnread(state.groupId, state.activeTextChannelId);
+      renderTypingBar();
       renderAll();
       renderPinsUI();
       renderSavedMessagesUI();
@@ -3499,6 +3852,8 @@ function openWs() {
       state.loadingOlderHistory = false;
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
       clearReplyTarget();
+      clearChannelUnread(state.groupId, state.activeTextChannelId);
+      renderTypingBar();
       els.pinnedPopover.classList.add('hidden');
       renderTextChannels();
       renderPinsUI();
@@ -3795,13 +4150,32 @@ function openWs() {
         if (!mesh) setupMesh();
         await mesh.handleSignal(msg.from, msg);
       }
+    } else if (msg.type === 'unread-ping') {
+      handleUnreadPing(msg);
+    } else if (msg.type === 'typing') {
+      handleRemoteTyping(msg);
     } else if (msg.type === 'chat') {
       if (msg.serverId && msg.serverId !== state.groupId) return;
       if (msg.channelId && msg.channelId !== state.activeTextChannelId) return;
       if (msg.id && state.seenMsgIds.has(msg.id)) return;
+      // Mesaj atan kişinin "yazıyor..." göstergesini anında kapat
+      if (msg.from) {
+        const tKey = `${state.groupId}:${state.activeTextChannelId}:${msg.from}`;
+        const tEntry = state.typingUsers.get(tKey);
+        if (tEntry) {
+          clearTimeout(tEntry.timer);
+          state.typingUsers.delete(tKey);
+          renderTypingBar();
+        }
+      }
       appendChat(msg, true);
       schedulePcBackupSave();
-      if (msg.from !== state.selfId) audioEngine.playSound('chat');
+      if (msg.from !== state.selfId && !state.mutedServers.has(state.groupId)) {
+        const focusedHere = state.windowFocused && !state.appHidden && !document.hidden;
+        if (focusedHere) {
+          audioEngine.playSound(isMessageMentioningSelf(msg) ? 'mention' : 'chat');
+        }
+      }
     } else if (msg.type === 'message-deleted') {
       handleMessageDeleted(msg.messageId, msg.serverId, msg.channelId);
       if (Array.isArray(msg.pinnedMessages) && msg.serverId === state.groupId && msg.channelId === state.activeTextChannelId) {
@@ -4746,7 +5120,8 @@ function renderMessageReactions(row, msg) {
 
 function buildChatRow(msg, isLive = false) {
   const row = document.createElement('div');
-  row.className = `chat-msg${isLive ? ' chat-msg-new' : ''}${msg.pinned ? ' chat-msg-pinned' : ''}`;
+  const mentionedMe = isMessageMentioningSelf(msg);
+  row.className = `chat-msg${isLive ? ' chat-msg-new' : ''}${msg.pinned ? ' chat-msg-pinned' : ''}${mentionedMe ? ' chat-msg-mentioned' : ''}`;
   if (msg.id) row.dataset.msgId = msg.id;
   if (msg.from) row.dataset.fromId = msg.from;
   row.dataset.dayKey = getDayKey(msg.ts);
@@ -5224,6 +5599,10 @@ function syncSettingsUI() {
   els.setBitrate.value = String(s.audioBitrate);
   els.setVidQ.value = String(s.videoQuality);
   els.setScreenQ.value = s.screenQuality || '1080_60';
+  if (els.setNotifyMode) {
+    const nm = s.desktopNotifyMode || 'mentions';
+    els.setNotifyMode.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === nm));
+  }
   els.setChatSounds.checked = s.chatSounds !== false;
   els.setJoinMuted.checked = Boolean(s.joinMuted);
   if (isTauri) {
@@ -5346,7 +5725,20 @@ async function initDesktop() {
     tauriListen('global-action', (ev) => runShortcutAction(ev.payload));
     tauriListen('global-ptt', (ev) => audioEngine.setExternalPttPressed(Boolean(ev.payload)));
     tauriListen('deep-link-invite', (ev) => handleIncomingInviteCode(ev.payload));
-    tauriListen('window-visibility', (ev) => setAppHidden(!ev.payload));
+    tauriListen('window-visibility', (ev) => {
+      const visible = Boolean(ev.payload);
+      setAppHidden(!visible);
+      if (visible) {
+        state.windowFocused = true;
+        clearChannelUnread(state.groupId, state.activeTextChannelId);
+      }
+    });
+    tauriListen('window-focus', (ev) => {
+      state.windowFocused = Boolean(ev.payload);
+      if (state.windowFocused) {
+        clearChannelUnread(state.groupId, state.activeTextChannelId);
+      }
+    });
     tauriListen('system-audio-frame', (ev) => {
       if (!state.screenOn || !state.shareSystemAudio || state.streamWatcherCount <= 0) return;
       if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount >= 196608) return;
@@ -5515,6 +5907,23 @@ function bindEvents() {
     closeAllContextMenus();
     if (srv) openInviteModal(srv.id);
   });
+  if (els.gCtxMute) {
+    els.gCtxMute.addEventListener('click', () => {
+      const srv = state.groupCtxTarget;
+      closeAllContextMenus();
+      if (!srv) return;
+      if (state.mutedServers.has(srv.id)) {
+        state.mutedServers.delete(srv.id);
+        showToast(`"${srv.name}" bildirimleri açıldı`, 'success');
+      } else {
+        state.mutedServers.add(srv.id);
+        showToast(`"${srv.name}" bildirimleri sessize alındı`);
+      }
+      saveMutedServers();
+      renderGroupRail();
+      if (srv.id === state.groupId) renderTextChannels();
+    });
+  }
   els.gCtxIcon.addEventListener('click', () => {
     state.pendingIconGroup = state.groupCtxTarget;
     closeAllContextMenus();
@@ -5827,9 +6236,48 @@ function bindEvents() {
     }
   }, { passive: true });
 
+  els.chatIn.addEventListener('input', () => {
+    maybeRequestWebNotifPermission();
+    updateMentionPickerFromInput();
+    const v = els.chatIn.value.trim();
+    if (v && !v.startsWith('/')) emitTypingSignal(true);
+    else emitTypingSignal(false);
+  });
+  els.chatIn.addEventListener('keydown', (e) => {
+    if (state.mentionItems.length > 0) {
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        state.mentionActiveIdx = (state.mentionActiveIdx + 1) % state.mentionItems.length;
+        renderMentionPicker();
+        return;
+      }
+      if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        state.mentionActiveIdx = (state.mentionActiveIdx - 1 + state.mentionItems.length) % state.mentionItems.length;
+        renderMentionPicker();
+        return;
+      }
+      if (e.key === 'Enter' || e.key === 'Tab') {
+        e.preventDefault();
+        insertMentionOption(state.mentionItems[state.mentionActiveIdx]);
+        return;
+      }
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        closeMentionPicker();
+        return;
+      }
+    }
+  });
+  els.chatIn.addEventListener('blur', () => {
+    setTimeout(() => closeMentionPicker(), 120);
+  });
+
   els.chatForm.addEventListener('submit', (e) => {
     e.preventDefault();
     closeEmojiPicker();
+    closeMentionPicker();
+    emitTypingSignal(false);
     const t = els.chatIn.value.trim();
     if (!t) return;
     if (handleMusicSlashCommand(t)) {
@@ -6213,6 +6661,14 @@ function bindEvents() {
     if (state.camOn) { stopCamera(); await toggleCamera(); }
   });
   els.setScreenQ.addEventListener('change', () => applySetting({ screenQuality: els.setScreenQ.value }));
+  if (els.setNotifyMode) {
+    els.setNotifyMode.querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => {
+        maybeRequestWebNotifPermission();
+        applySetting({ desktopNotifyMode: b.dataset.value });
+      });
+    });
+  }
   els.setChatSounds.addEventListener('change', () => {
     applySetting({ chatSounds: els.setChatSounds.checked }).then(() => {
       if (els.setChatSounds.checked) audioEngine.playSound('chat');
@@ -6270,7 +6726,20 @@ function bindEvents() {
     showToast('Tüm ayarlar ve kısayollar sıfırlandı', 'success');
   });
   navigator.mediaDevices?.addEventListener?.('devicechange', () => populateDevices());
-  document.addEventListener('visibilitychange', () => setAppHidden(document.hidden));
+  document.addEventListener('visibilitychange', () => {
+    setAppHidden(document.hidden);
+    if (!document.hidden) {
+      state.windowFocused = true;
+      clearChannelUnread(state.groupId, state.activeTextChannelId);
+    }
+  });
+  window.addEventListener('focus', () => {
+    state.windowFocused = true;
+    clearChannelUnread(state.groupId, state.activeTextChannelId);
+  });
+  window.addEventListener('blur', () => {
+    state.windowFocused = false;
+  });
   window.addEventListener('online', () => {
     if (state.session && (!ws || ws.readyState !== WebSocket.OPEN)) {
       openWs();

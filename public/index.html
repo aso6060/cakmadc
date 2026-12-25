@@ -83,6 +83,7 @@
 
   <div id="group-ctx-menu" class="ctx-menu hidden" role="menu">
     <button type="button" id="gctx-copy-btn" class="ctx-action-btn">Davet Kodu / Linki</button>
+    <button type="button" id="gctx-mute-btn" class="ctx-action-btn">Bildirimleri Sessize Al</button>
     <button type="button" id="gctx-icon-btn" class="ctx-action-btn">Sunucu İkonunu Değiştir</button>
     <button type="button" id="gctx-remove-btn" class="ctx-action-btn danger">Sunucuyu Sil</button>
     <input id="gctx-icon-input" type="file" accept="image/*" hidden />
@@ -378,6 +379,8 @@
           <div id="music-search-list" class="music-search-list"></div>
         </div>
 
+        <div id="chat-typing-bar" class="chat-typing-bar hidden" aria-live="polite"></div>
+
         <div id="chat-reply-bar" class="chat-reply-bar hidden">
           <div class="chat-reply-bar-left">
             <span class="chat-reply-bar-label">↩ Yanıtlanıyor:</span>
@@ -388,6 +391,7 @@
         </div>
 
         <form id="chat-form" class="chat-form">
+          <div id="mention-picker" class="mention-picker hidden" role="listbox" aria-label="Kullanıcı Etiketle"></div>
           <div id="chat-plus-menu" class="chat-plus-menu hidden" role="menu">
             <button type="button" id="chat-plus-upload" class="ctx-action-btn ctx-icon-row">
               <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="12" y1="18" x2="12" y2="12"/><polyline points="9 15 12 12 15 15"/></svg>
@@ -862,6 +866,15 @@
             </div>
 
             <div class="sub-card">
+              <div class="setting-group" style="margin-bottom:4px;">
+                <label>Masaüstü Bildirimleri</label>
+                <div class="segmented-control" id="set-notify-mode">
+                  <button type="button" data-value="mentions" class="active">Sadece @Etiketlenince</button>
+                  <button type="button" data-value="all">Tüm Mesajlar</button>
+                  <button type="button" data-value="off">Kapalı</button>
+                </div>
+                <p class="helper-text">Pencere arka planda veya tepsideyken Windows bildirimi ve görev çubuğu uyarısı verir.</p>
+              </div>
               <div class="toggle-row">
                 <div>
                   <strong>Sohbet Bildirim Sesi</strong>
@@ -951,6 +964,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=23"></script>
+  <script type="module" src="/js/app.js?v=24"></script>
 </body>
 </html>

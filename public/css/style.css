@@ -1895,3 +1895,160 @@ body.app-hidden *::after {
   background: rgba(255, 255, 255, 0.05);
   border: 1px solid rgba(255, 255, 255, 0.07);
 }
+
+/* ===================== AŞAMA 1: BİLDİRİMLER, OKUNMAMIŞ ROZETİ, @ETİKET & YAZIYOR ===================== */
+.rail-badge {
+  position: absolute;
+  right: 4px;
+  bottom: -2px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: #f23f42;
+  color: #fff;
+  font-size: 11px;
+  font-weight: 800;
+  line-height: 18px;
+  text-align: center;
+  box-shadow: 0 0 0 2.5px var(--bg-rail, #10121a);
+  pointer-events: none;
+  z-index: 3;
+}
+.rail-item-wrap.has-unread .rail-pill {
+  height: 10px;
+  opacity: 1;
+  background: #e4e7f0;
+}
+.rail-item-wrap.is-muted .rail-item {
+  opacity: 0.62;
+}
+.rail-muted-dot {
+  position: absolute;
+  right: 5px;
+  top: -2px;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #232736;
+  color: #8f96aa;
+  font-size: 9px;
+  line-height: 14px;
+  text-align: center;
+  border: 1.5px solid var(--bg-rail, #10121a);
+  pointer-events: none;
+  z-index: 3;
+}
+.channel-row.has-unread .channel-title {
+  color: #fff;
+  font-weight: 700;
+}
+.channel-unread-badge {
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: #f3f5fc;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 18px;
+  text-align: center;
+  margin-right: 4px;
+}
+.channel-unread-badge.is-mention {
+  background: #f23f42;
+  color: #fff;
+}
+.chat-mention {
+  display: inline-block;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: rgba(108, 99, 255, 0.24);
+  color: #c9ccff;
+  font-weight: 600;
+}
+.chat-mention.is-self {
+  background: rgba(250, 168, 26, 0.24);
+  color: #ffd37a;
+}
+.chat-msg.chat-msg-mentioned {
+  background: rgba(250, 168, 26, 0.08);
+  border-left: 3px solid #faa81a;
+  padding-left: 9px;
+  border-radius: 6px;
+}
+.chat-typing-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 16px 4px;
+  font-size: 12px;
+  color: var(--text-muted);
+  min-height: 20px;
+  user-select: none;
+}
+.chat-typing-bar.hidden { display: none !important; }
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.typing-dots i {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--accent, #6c63ff);
+  opacity: 0.4;
+  animation: typingPulse 1.2s infinite ease-in-out;
+}
+.typing-dots i:nth-child(2) { animation-delay: 0.2s; }
+.typing-dots i:nth-child(3) { animation-delay: 0.4s; }
+@keyframes typingPulse {
+  0%, 80%, 100% { opacity: 0.35; transform: translateY(0); }
+  40% { opacity: 1; transform: translateY(-2px); }
+}
+.mention-picker {
+  position: absolute;
+  left: 12px;
+  right: 12px;
+  bottom: calc(100% + 6px);
+  max-height: 240px;
+  overflow-y: auto;
+  background: rgba(20, 23, 34, 0.98);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 10px;
+  padding: 6px;
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  z-index: 60;
+}
+.mention-picker.hidden { display: none !important; }
+.mention-opt {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 7px 10px;
+  border: none;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  text-align: left;
+}
+.mention-opt:hover,
+.mention-opt.active {
+  background: rgba(108, 99, 255, 0.22);
+}
+.mention-opt-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.mention-opt-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+}

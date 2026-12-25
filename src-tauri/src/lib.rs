@@ -952,6 +952,49 @@ fn win_hide_to_tray(app: AppHandle, window: tauri::WebviewWindow, pref: State<'_
 }
 
 #[tauri::command]
+fn bring_window_to_front(app: AppHandle) {
+    bring_to_front(&app);
+}
+
+#[tauri::command]
+fn flash_taskbar(app: AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let focused = w.is_focused().unwrap_or(false);
+        if !focused {
+            let _ = w.request_user_attention(Some(tauri::UserAttentionType::Informational));
+        }
+    }
+}
+
+#[tauri::command]
+fn show_native_notification(title: String, body: String) {
+    #[cfg(windows)]
+    {
+        let safe_title: String = title.chars().filter(|c| !c.is_control()).take(120).collect();
+        let safe_body: String = body.chars().filter(|c| !c.is_control()).take(240).collect();
+        std::thread::spawn(move || {
+            use std::os::windows::process::CommandExt;
+            let script = r#"
+$t = [System.Security.SecurityElement]::Escape($env:CAKMADC_NT_TITLE)
+$b = [System.Security.SecurityElement]::Escape($env:CAKMADC_NT_BODY)
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null
+[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null
+$xml = New-Object Windows.Data.Xml.Dom.XmlDocument
+$xml.LoadXml("<toast><visual><binding template='ToastGeneric'><text>$t</text><text>$b</text></binding></visual></toast>")
+$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('com.sesegel.desktop').Show($toast)
+"#;
+            let mut cmd = std::process::Command::new("powershell.exe");
+            cmd.args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
+                .env("CAKMADC_NT_TITLE", safe_title)
+                .env("CAKMADC_NT_BODY", safe_body)
+                .creation_flags(0x0800_0000);
+            let _ = cmd.status();
+        });
+    }
+}
+
+#[tauri::command]
 fn set_close_to_tray(enabled: bool, pref: State<'_, CloseToTray>) {
     pref.0.store(enabled, Ordering::Relaxed);
 }
@@ -1485,15 +1528,24 @@ pub fn run() {
                 let wc = win.clone();
                 let ah_close = app.handle().clone();
                 win.on_window_event(move |ev| {
-                    if let WindowEvent::CloseRequested { api, .. } = ev {
-                        if close_pref_win.load(Ordering::Relaxed) {
-                            api.prevent_close();
-                            let _ = ah_close.emit("window-visibility", false);
-                            let _ = wc.hide();
-                            schedule_tray_trim();
-                        } else {
-                            ah_close.exit(0);
+                    match ev {
+                        WindowEvent::CloseRequested { api, .. } => {
+                            if close_pref_win.load(Ordering::Relaxed) {
+                                api.prevent_close();
+                                let _ = ah_close.emit("window-visibility", false);
+                                let _ = wc.hide();
+                                schedule_tray_trim();
+                            } else {
+                                ah_close.exit(0);
+                            }
                         }
+                        WindowEvent::Focused(focused) => {
+                            let _ = ah_close.emit("window-focus", *focused);
+                            if *focused {
+                                let _ = wc.request_user_attention(None);
+                            }
+                        }
+                        _ => {}
                     }
                 });
             }
@@ -1511,6 +1563,9 @@ pub fn run() {
             win_minimize,
             win_toggle_maximize,
             win_hide_to_tray,
+            bring_window_to_front,
+            flash_taskbar,
+            show_native_notification,
             set_close_to_tray,
             get_resource_usage,
             set_global_shortcuts,
