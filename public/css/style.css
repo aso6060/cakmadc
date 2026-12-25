@@ -2173,3 +2173,20 @@ body.app-hidden *::after {
 .channel-row.ch-drag-over {
   box-shadow: inset 0 2px 0 0 var(--accent, #6c63ff);
 }
+
+.stream-quality-quick {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 7px;
+  padding: 3px 7px;
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  outline: none;
+}
+.stream-quality-quick option {
+  background: #141824;
+  color: #f3f5fc;
+}
+.stream-quality-quick.hidden { display: none !important; }

@@ -322,6 +322,13 @@
               <button type="button" id="stream-audio-pill" class="stream-audio-pill hidden" title="Yayın sesini ayarlamak için tıkla veya yayına sağ tıkla">🔊 %100</button>
             </div>
             <div class="stream-actions">
+              <select id="stream-quality-quick" class="stream-quality-quick hidden" title="Yayın kalitesini canlı değiştir (düşük upload / ping dostu)">
+                <option value="480_30">480p 30</option>
+                <option value="720_30">720p 30</option>
+                <option value="720_60">720p 60</option>
+                <option value="1080_30">1080p 30</option>
+                <option value="1080_60">1080p 60</option>
+              </select>
               <button type="button" id="stream-chat-toggle-btn" class="mini-pill-btn">Sohbeti Göster</button>
               <button type="button" id="stream-fullscreen-btn" class="mini-pill-btn">Tam Ekran</button>
               <button type="button" id="stream-hide-btn" class="mini-pill-btn danger">Yayından Çık</button>
@@ -867,9 +874,13 @@
             <div class="setting-group">
               <label for="set-screen-quality">Ekran Paylaşımı Kalitesi</label>
               <select id="set-screen-quality">
-                <option value="720_30">720p 30 FPS — Hafif (Düşük RAM / İnternet)</option>
-                <option value="1080_60" selected>1080p 60 FPS — Akıcı (Oyun Yayını)</option>
+                <option value="480_30">480p 30 FPS — Ultra Hafif (~0.6 Mbps • En Düşük Ping)</option>
+                <option value="720_30" selected>720p 30 FPS — Ping Dostu / Önerilen (~1.5 Mbps)</option>
+                <option value="720_60">720p 60 FPS — Akıcı Oyun (~2.4 Mbps)</option>
+                <option value="1080_30">1080p 30 FPS — Net Görüntü (~2.5 Mbps)</option>
+                <option value="1080_60">1080p 60 FPS — Yüksek Upload (~4.5 Mbps)</option>
               </select>
+              <p class="helper-text">Upload hızın düşükse veya yayında ping yükseliyorsa <strong>720p 30 FPS</strong> veya <strong>480p 30 FPS</strong> seç; ses her zaman önceliklidir.</p>
             </div>
             <div class="video-preview-box">
               <video id="settings-video-preview" autoplay muted playsinline></video>
@@ -1001,6 +1012,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=27"></script>
+  <script type="module" src="/js/app.js?v=28"></script>
 </body>
 </html>

@@ -1,7 +1,19 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=26';
-import { WebRTCMesh } from './webrtc.js?v=23';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=28';
+import { WebRTCMesh } from './webrtc.js?v=28';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
+
+const SCREEN_QUALITY_PROFILES = {
+  '480_30': { w: 854, h: 480, fps: 30, maxBitrate: 650_000, relayMaxW: 640, relayIntervalMs: 110, relayQuality: 0.54, label: '480p 30 FPS' },
+  '720_30': { w: 1280, h: 720, fps: 30, maxBitrate: 1_500_000, relayMaxW: 854, relayIntervalMs: 90, relayQuality: 0.60, label: '720p 30 FPS' },
+  '720_60': { w: 1280, h: 720, fps: 60, maxBitrate: 2_400_000, relayMaxW: 960, relayIntervalMs: 75, relayQuality: 0.64, label: '720p 60 FPS' },
+  '1080_30': { w: 1920, h: 1080, fps: 30, maxBitrate: 2_500_000, relayMaxW: 1024, relayIntervalMs: 85, relayQuality: 0.64, label: '1080p 30 FPS' },
+  '1080_60': { w: 1920, h: 1080, fps: 60, maxBitrate: 4_500_000, relayMaxW: 1152, relayIntervalMs: 65, relayQuality: 0.68, label: '1080p 60 FPS' },
+};
+
+function getScreenQualityProfile(q) {
+  return SCREEN_QUALITY_PROFILES[q] || SCREEN_QUALITY_PROFILES['720_30'];
+}
 
 const e2ee = new E2EEEngine();
 
@@ -556,7 +568,7 @@ const els = {
   activeVoicePill: $('active-voice-pill'), copyInviteBtn: $('copy-invite-btn'),
   pingPill: $('ping-pill'), pingTxt: $('ping-text'),
   streamStage: $('stream-stage'), streamTitle: $('stream-title'), streamModeBadge: $('stream-mode-badge'),
-  streamAudioPill: $('stream-audio-pill'),
+  streamAudioPill: $('stream-audio-pill'), streamQualityQuick: $('stream-quality-quick'),
   streamChatToggleBtn: $('stream-chat-toggle-btn'), streamFsBtn: $('stream-fullscreen-btn'), streamHideBtn: $('stream-hide-btn'),
   streamVideoWrap: $('stream-video-wrap'), streamVideo: $('stream-video'), streamCanvas: $('stream-canvas'), streamLoading: $('stream-loading'),
   autoplayBtn: $('autoplay-unlock-btn'), pttBanner: $('ptt-hint-banner'), pttKey: $('ptt-hint-key'),
@@ -2612,6 +2624,10 @@ function renderStreamStage() {
     els.streamStage.classList.remove('hidden');
     els.streamTitle.textContent = `${profile.name || 'Sen'} — ${isCam ? 'Kamera Önizleme' : 'Ekran Yayını Önizleme'}`;
     els.streamModeBadge.textContent = state.streamWatcherCount > 0 ? `${state.streamWatcherCount} izleyici` : 'Önizleme';
+    if (els.streamQualityQuick) {
+      els.streamQualityQuick.classList.toggle('hidden', isCam);
+      els.streamQualityQuick.value = audioEngine.settings.screenQuality || '720_30';
+    }
     els.streamCanvas.classList.add('hidden');
     els.streamLoading.classList.add('hidden');
     els.streamVideo.classList.remove('hidden');
@@ -2632,6 +2648,7 @@ function renderStreamStage() {
   }
 
   els.streamStage.classList.remove('hidden');
+  if (els.streamQualityQuick) els.streamQualityQuick.classList.add('hidden');
   const label = peer.screenOn ? 'Ekran Yayını' : 'Kamera';
   els.streamTitle.textContent = `${peer.name} — ${label}`;
   syncStreamAudioPill();
@@ -2745,6 +2762,15 @@ function syncVideoRelaySender() {
     stopSystemAudioCapture();
   }
 
+  // Sadece WebRTC P2P kuramayan (CGNAT arkası) izleyici varsa TCP WebSocket JPEG yedeğini çalıştır!
+  // P2P zaten bağlıysa çift upload ve TCP bufferbloat ping yükselmesini %100 engelle!
+  const needWsVideoRelay = !mesh || !mesh.allPeersConnected();
+  if (!needWsVideoRelay) {
+    if (videoRelayTimer) { clearInterval(videoRelayTimer); videoRelayTimer = null; }
+    videoRelayBusy = false;
+    return;
+  }
+
   if (!relayCapVideo) {
     relayCapVideo = document.createElement('video');
     relayCapVideo.muted = true;
@@ -2764,14 +2790,22 @@ function syncVideoRelaySender() {
 
   if (videoRelayTimer) return;
 
-  // Fast JPEG live relay (~18-20 FPS, 4x faster encode than WebP, works 100% through Turkey CGNAT!)
+  const profInit = getScreenQualityProfile(audioEngine.settings.screenQuality);
+  let relaySkipTick = 0;
+
+  // Ping-dostu düşük bufferbloat JPEG relay (sadece P2P kuramayan CGNAT eşleri için)
   videoRelayTimer = setInterval(() => {
     if (videoRelayBusy || !ws || ws.readyState !== WebSocket.OPEN) return;
-    if (ws.bufferedAmount > 320000) return;
+    // TCP kuyruğunu 64 KB altında tut — ses ve ping paketleri asla şişmesin!
+    if (ws.bufferedAmount > 65536) return;
     if (!relayCapVideo || relayCapVideo.readyState < 2 || !relayCapVideo.videoWidth) return;
 
-    const is720 = audioEngine.settings.screenQuality === '720_30';
-    const maxW = kind === 1 ? (is720 ? 1024 : 1280) : 640;
+    const highPing = (state.serverPingMs || 0) > 120 || ws.bufferedAmount > 24000;
+    if (highPing && ((relaySkipTick++ & 1) === 1)) return;
+
+    const prof = getScreenQualityProfile(audioEngine.settings.screenQuality);
+    const baseMaxW = kind === 1 ? prof.relayMaxW : 560;
+    const maxW = highPing ? Math.min(baseMaxW, 640) : baseMaxW;
     const scale = Math.min(1, maxW / relayCapVideo.videoWidth);
     const w = Math.max(2, Math.round(relayCapVideo.videoWidth * scale));
     const h = Math.max(2, Math.round(relayCapVideo.videoHeight * scale));
@@ -2782,6 +2816,7 @@ function syncVideoRelaySender() {
 
     videoRelayBusy = true;
     relayCapCtx.drawImage(relayCapVideo, 0, 0, w, h);
+    const jpegQ = kind === 1 ? (highPing ? Math.max(0.46, prof.relayQuality - 0.1) : prof.relayQuality) : 0.62;
     relayCapCanvas.toBlob(
       (blob) => {
         if (!blob || !ws || ws.readyState !== WebSocket.OPEN) {
@@ -2793,7 +2828,7 @@ function syncVideoRelaySender() {
           out[0] = 0x43; out[1] = 0x44; out[2] = 0x56; out[3] = 0x31; // "CDV1"
           out[4] = kind;
           out.set(new Uint8Array(imgBuf), 5);
-          if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 600000) {
+          if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) {
             ws.send(out.buffer);
           }
         }).finally(() => {
@@ -2801,9 +2836,9 @@ function syncVideoRelaySender() {
         });
       },
       'image/jpeg',
-      kind === 1 ? 0.76 : 0.72
+      jpegQ
     );
-  }, 55);
+  }, profInit.relayIntervalMs);
 }
 
 async function handleRelayVideoBinary(ab, peerId, payloadOffset) {
@@ -3390,6 +3425,10 @@ function setupMesh() {
     getCamStream: () => state.localCamStream,
     getScreenStream: () => state.localScreenStream,
     getAudioBitrate: () => audioEngine.settings.audioBitrate,
+    getScreenConfig: () => {
+      const p = getScreenQualityProfile(audioEngine.settings.screenQuality);
+      return { maxBitrate: p.maxBitrate, maxFramerate: p.fps };
+    },
   });
   mesh.setSelfId(state.selfId);
 
@@ -3443,6 +3482,7 @@ function setupMesh() {
     if (!p) return;
     if (st !== 'connected') p.p2pAudioFlowing = false;
     updateRelayState();
+    syncVideoRelaySender();
   };
   mesh.onPeerStats = (peerId, stats) => {
     const p = state.voicePeers.get(peerId) || state.members.get(peerId);
@@ -4848,10 +4888,12 @@ async function toggleScreenShare() {
     return;
   }
   try {
-    const is720 = audioEngine.settings.screenQuality === '720_30';
-    const videoConstraints = is720
-      ? { width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, frameRate: { ideal: 30, max: 30 } }
-      : { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: 60, max: 60 } };
+    const sq = getScreenQualityProfile(audioEngine.settings.screenQuality);
+    const videoConstraints = {
+      width: { ideal: sq.w, max: sq.w },
+      height: { ideal: sq.h, max: sq.h },
+      frameRate: { ideal: sq.fps, max: sq.fps },
+    };
     try {
       state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
         video: videoConstraints,
@@ -6043,7 +6085,8 @@ function syncSettingsUI() {
   els.sfxVolWrap.classList.toggle('hidden', !s.soundEffects);
   els.setBitrate.value = String(s.audioBitrate);
   els.setVidQ.value = String(s.videoQuality);
-  els.setScreenQ.value = s.screenQuality || '1080_60';
+  els.setScreenQ.value = s.screenQuality || '720_30';
+  if (els.streamQualityQuick) els.streamQualityQuick.value = els.setScreenQ.value;
   if (els.setNotifyMode) {
     const nm = s.desktopNotifyMode || 'mentions';
     els.setNotifyMode.querySelectorAll('button').forEach((b) => b.classList.toggle('active', b.dataset.value === nm));
@@ -7187,7 +7230,30 @@ function bindEvents() {
     await applySetting({ videoQuality: els.setVidQ.value });
     if (state.camOn) { stopCamera(); await toggleCamera(); }
   });
-  els.setScreenQ.addEventListener('change', () => applySetting({ screenQuality: els.setScreenQ.value }));
+  const applyLiveScreenQuality = async (nextQ) => {
+    await applySetting({ screenQuality: nextQ });
+    if (els.setScreenQ) els.setScreenQ.value = nextQ;
+    if (els.streamQualityQuick) els.streamQualityQuick.value = nextQ;
+    const sq = getScreenQualityProfile(nextQ);
+    if (state.screenOn && state.localScreenStream) {
+      const vt = state.localScreenStream.getVideoTracks()[0];
+      if (vt && typeof vt.applyConstraints === 'function') {
+        vt.applyConstraints({
+          width: { ideal: sq.w, max: sq.w },
+          height: { ideal: sq.h, max: sq.h },
+          frameRate: { ideal: sq.fps, max: sq.fps },
+        }).catch(() => {});
+      }
+      if (mesh) mesh.updateScreenQuality();
+      if (videoRelayTimer) { clearInterval(videoRelayTimer); videoRelayTimer = null; }
+      syncVideoRelaySender();
+      showToast(`Yayın kalitesi canlı güncellendi: ${sq.label}`, 'success');
+    }
+  };
+  els.setScreenQ.addEventListener('change', () => applyLiveScreenQuality(els.setScreenQ.value));
+  if (els.streamQualityQuick) {
+    els.streamQualityQuick.addEventListener('change', () => applyLiveScreenQuality(els.streamQualityQuick.value));
+  }
   if (els.setNotifyMode) {
     els.setNotifyMode.querySelectorAll('button').forEach((b) => {
       b.addEventListener('click', () => {

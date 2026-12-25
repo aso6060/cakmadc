@@ -1,5 +1,5 @@
 export class WebRTCMesh {
-  constructor({ iceServers, sendSignal, getAudioTrack, getCamStream, getScreenStream, getAudioBitrate }) {
+  constructor({ iceServers, sendSignal, getAudioTrack, getCamStream, getScreenStream, getAudioBitrate, getScreenConfig }) {
     this.iceServers = iceServers || [
       { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.l.google.com:19302' },
@@ -9,6 +9,7 @@ export class WebRTCMesh {
     this.getCamStream = getCamStream;
     this.getScreenStream = getScreenStream;
     this.getAudioBitrate = getAudioBitrate;
+    this.getScreenConfig = getScreenConfig;
     this.selfId = null;
     this.peers = new Map();
 
@@ -74,16 +75,51 @@ export class WebRTCMesh {
     return out.join('\r\n');
   }
 
-  async _applyScreenHighBitrate(sender) {
+  allPeersConnected() {
+    if (this.peers.size === 0) return false;
+    for (const entry of this.peers.values()) {
+      if (entry.pc.connectionState !== 'connected') return false;
+    }
+    return true;
+  }
+
+  async _applyAudioPriority(sender) {
     if (!sender || typeof sender.getParameters !== 'function') return;
     try {
       const params = sender.getParameters();
       if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
-      params.encodings[0].maxBitrate = 6_000_000;
-      params.encodings[0].maxFramerate = 60;
-      params.degradationPreference = 'maintain-framerate';
+      params.encodings[0].priority = 'high';
+      params.encodings[0].networkPriority = 'high';
       await sender.setParameters(params);
     } catch {}
+  }
+
+  async _applyScreenHighBitrate(sender) {
+    if (!sender || typeof sender.getParameters !== 'function') return;
+    try {
+      const cfg = this.getScreenConfig?.() || { maxBitrate: 1_500_000, maxFramerate: 30 };
+      const peerCount = Math.max(1, this.peers.size);
+      // Çoklu izleyici varsa toplam upload bütçesini böl ki ping yükselmesin
+      const perPeerBitrate = peerCount > 1
+        ? Math.max(450_000, Math.round((cfg.maxBitrate * 1.25) / peerCount))
+        : cfg.maxBitrate;
+      const params = sender.getParameters();
+      if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+      params.encodings[0].maxBitrate = perPeerBitrate;
+      params.encodings[0].maxFramerate = cfg.maxFramerate || 30;
+      params.encodings[0].priority = 'low';
+      params.encodings[0].networkPriority = 'low';
+      params.degradationPreference = 'balanced';
+      await sender.setParameters(params);
+    } catch {}
+  }
+
+  updateScreenQuality() {
+    for (const entry of this.peers.values()) {
+      if (entry.screenVideoSender) {
+        this._applyScreenHighBitrate(entry.screenVideoSender);
+      }
+    }
   }
 
   createPeer(peerId, { replaceExisting = false } = {}) {
@@ -127,6 +163,7 @@ export class WebRTCMesh {
     const audioTrack = this.getAudioTrack?.();
     if (audioTrack) {
       entry.audioSender = pc.addTrack(audioTrack, new MediaStream([audioTrack]));
+      this._applyAudioPriority(entry.audioSender);
     } else {
       try { pc.addTransceiver('audio', { direction: 'recvonly' }); } catch {}
     }

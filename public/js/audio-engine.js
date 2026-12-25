@@ -3,7 +3,7 @@ export const DEFAULT_AUDIO_SETTINGS = {
   outputDeviceId: 'default',
   videoDeviceId: 'default',
   videoQuality: '720',
-  screenQuality: '1080_60',
+  screenQuality: '720_30',
   inputVolume: 100,
   outputVolume: 100,
   noiseSuppressionMode: 'standard',
