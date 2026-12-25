@@ -759,6 +759,7 @@ function schedulePcBackupSave() {
           name: s.name,
           icon: s.icon || old.icon || '',
           isOwner: Boolean(s.isOwner),
+          ownerId: s.ownerId || old.ownerId || '',
           textChannels: isCurrent && state.textChannels.length ? state.textChannels : (old.textChannels || []),
           voiceChannels: isCurrent && state.channels.length ? state.channels : (old.voiceChannels || []),
         });
@@ -2030,9 +2031,21 @@ function openWs() {
       renderMusicSearchResults(msg.query || '', msg.results || [], Boolean(msg.fromCache));
     } else if (msg.type === 'music-notice') {
       if (msg.message) showToast(msg.message);
+    } else if (msg.type === 'notice') {
+      if (msg.message) showToast(msg.message, 'success');
     } else if (msg.type === 'error') {
       showToast(msg.message || 'Hata', 'error');
     } else if (msg.type === 'no-servers') {
+      // Sunucu sıfırlandıysa ve PC yedeğinde kayıtlı sunucular varsa otomatik geri yükle
+      const localBk = loadPcBackup();
+      if (!msg.notice && localBk.servers.length > 0 && restoreAttemptedForToken !== state.session?.sessionToken) {
+        const restored = await tryRestoreFromPcBackup();
+        if (restored) {
+          showToast('Sunucuların bilgisayarındaki yedekten geri yüklendi!', 'success');
+          openWs();
+          return;
+        }
+      }
       leaveVoiceChannel(false);
       state.connectedServer = false;
       state.hasEverConnected = true;
@@ -2690,19 +2703,63 @@ function requestOlderMessages() {
   });
 }
 
+function getDayKey(ts) {
+  const d = new Date(ts || Date.now());
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function formatDayDivider(ts) {
+  const d = new Date(ts || Date.now());
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const msgStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((todayStart - msgStart) / 86400000);
+  if (diffDays === 0) return 'Bugün';
+  if (diffDays === 1) return 'Dün';
+  return d.toLocaleDateString('tr-TR', { day: 'numeric', month: 'long', year: 'numeric' });
+}
+
+function formatMessageTimestamp(ts) {
+  const d = new Date(ts || Date.now());
+  const now = new Date();
+  const todayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+  const msgStart = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diffDays = Math.round((todayStart - msgStart) / 86400000);
+  const hm = d.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+  const full = d.toLocaleDateString('tr-TR', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' }) + `, ${hm}`;
+  let label;
+  if (diffDays === 0) label = `Bugün ${hm}`;
+  else if (diffDays === 1) label = `Dün ${hm}`;
+  else {
+    const dd = String(d.getDate()).padStart(2, '0');
+    const mm = String(d.getMonth() + 1).padStart(2, '0');
+    label = `${dd}.${mm}.${d.getFullYear()} ${hm}`;
+  }
+  return { label, full };
+}
+
+function buildDayDivider(ts) {
+  const div = document.createElement('div');
+  div.className = 'chat-day-divider';
+  div.dataset.dayKey = getDayKey(ts);
+  div.innerHTML = `<span>${escapeHtml(formatDayDivider(ts))}</span>`;
+  return div;
+}
+
 function buildChatRow(msg, isLive = false) {
   const row = document.createElement('div');
   row.className = isLive ? 'chat-msg chat-msg-new' : 'chat-msg';
   if (msg.id) row.dataset.msgId = msg.id;
+  row.dataset.dayKey = getDayKey(msg.ts);
   const av = document.createElement('div');
   av.className = 'avatar-circle avatar-sm';
   const liveMember = msg.from ? state.members.get(msg.from) : null;
   renderAvatar(av, msg.name, msg.avatar || liveMember?.avatar || '');
   const body = document.createElement('div');
   body.className = 'chat-msg-body';
-  const time = new Date(msg.ts || Date.now()).toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+  const { label: timeLabel, full: timeFull } = formatMessageTimestamp(msg.ts);
   const textHtml = msg.text ? `<div class="chat-msg-text">${linkify(msg.text)}</div>` : '';
-  body.innerHTML = `<div class="chat-msg-head"><span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time">${time}</span></div>${textHtml}`;
+  body.innerHTML = `<div class="chat-msg-head"><span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span></div>${textHtml}`;
 
   if (msg.attachment && msg.attachment.url) {
     const att = msg.attachment;
@@ -2764,7 +2821,13 @@ function renderChatHistory() {
   state.chatMessages = deduped;
   state.chatWindowStart = Math.max(0, deduped.length - MAX_CHAT_DOM);
   const frag = document.createDocumentFragment();
+  let lastDayKey = null;
   for (let i = state.chatWindowStart; i < deduped.length; i++) {
+    const dk = getDayKey(deduped[i].ts);
+    if (dk !== lastDayKey) {
+      frag.appendChild(buildDayDivider(deduped[i].ts));
+      lastDayKey = dk;
+    }
     frag.appendChild(buildChatRow(deduped[i], false));
   }
   els.chatMsgs.appendChild(frag);
@@ -2783,13 +2846,23 @@ function prependOlderMessages(olderList, hasMore, newOldestSeq) {
 
   const frag = document.createDocumentFragment();
   const added = [];
+  let prevDayKey = null;
   for (const item of olderList) {
     if (item.id && state.seenMsgIds.has(item.id)) continue;
     if (item.id) state.seenMsgIds.add(item.id);
     added.push(item);
+    const dk = getDayKey(item.ts);
+    if (dk !== prevDayKey) {
+      frag.appendChild(buildDayDivider(item.ts));
+      prevDayKey = dk;
+    }
     frag.appendChild(buildChatRow(item, false));
   }
   if (added.length > 0) {
+    const firstExistingDiv = els.chatMsgs.querySelector('.chat-day-divider');
+    if (firstExistingDiv && prevDayKey && firstExistingDiv.dataset.dayKey === prevDayKey) {
+      firstExistingDiv.remove();
+    }
     state.chatMessages = [...added, ...state.chatMessages];
     els.chatMsgs.prepend(frag);
   }
@@ -2809,6 +2882,11 @@ function appendChat(msg, isLive = false) {
   const empty = els.chatMsgs.querySelector('.chat-empty');
   if (empty) empty.remove();
   const nearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 140;
+  const msgDayKey = getDayKey(msg.ts);
+  const lastRow = els.chatMsgs.querySelector('.chat-msg:last-of-type');
+  if (!lastRow || lastRow.dataset.dayKey !== msgDayKey) {
+    els.chatMsgs.appendChild(buildDayDivider(msg.ts));
+  }
   els.chatMsgs.appendChild(buildChatRow(msg, isLive));
   if (nearBottom) {
     const rendered = els.chatMsgs.querySelectorAll('.chat-msg');
@@ -3184,9 +3262,36 @@ function bindEvents() {
       renderAvatar(els.newGrpIconPrev, els.newGrpNameIn.value || 'S', state.newGroupIconData);
     } catch {}
   });
+  function looksLikeInviteForCreate(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return false;
+    if (/(?:https?:\/\/|cakmadc:\/\/|çakmadc:\/\/|onrender\.com|\/davet\/|\/invite\/)/i.test(s)) return true;
+    // Boşluksuz, hem harf hem rakam içeren 8-12 karakterlik rastgele davet kodu kalıbı
+    if (/^[A-Za-z0-9]{8,12}$/.test(s) && /[0-9]/.test(s) && /[A-Z]/.test(s)) return true;
+    return false;
+  }
+  function redirectInviteToJoinTab(raw) {
+    const code = parseInviteCode(raw) || raw.trim();
+    els.newGrpNameIn.value = '';
+    switchGroupTab('join');
+    els.joinGrpLinkIn.value = code;
+    els.joinGrpLinkIn.focus();
+    showToast('Bu bir davet linki/kodu! "Davetle Katıl" sekmesine aktarıldı, katılmak için butona bas.', 'success');
+  }
+  els.newGrpNameIn.addEventListener('paste', (e) => {
+    const pasted = (e.clipboardData || window.clipboardData)?.getData('text') || '';
+    if (looksLikeInviteForCreate(pasted)) {
+      e.preventDefault();
+      redirectInviteToJoinTab(pasted);
+    }
+  });
   els.btnCreateGrp.addEventListener('click', () => {
     const name = els.newGrpNameIn.value.trim();
     if (!name) { showToast('Sunucu adı yazmalısın', 'error'); return; }
+    if (looksLikeInviteForCreate(name)) {
+      redirectInviteToJoinTab(name);
+      return;
+    }
     if (!ws || ws.readyState !== WebSocket.OPEN) { showToast('Sunucuya bağlanılıyor, biraz bekle', 'error'); return; }
     const icon = state.newGroupIconData || '';
     closeGroupModal();

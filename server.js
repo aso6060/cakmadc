@@ -607,7 +607,27 @@ function createSeseGelServer(options = {}) {
           sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı sunucu oluşturuyorsun, biraz bekle.' });
           return;
         }
-        const name = sanitizeTitle(data.name);
+        const rawInput = typeof data.name === 'string' ? data.name.trim() : '';
+        if (!rawInput) { sendJson(ws, { type: 'error', message: 'Sunucu adı yazmalısın.' }); return; }
+
+        // Davet linki veya mevcut bir davet kodu yanlışlıkla "Sunucu Kur" kutusuna yapıştırıldıysa yeni sunucu açma, doğrudan mevcut sunucuya katıl!
+        const urlInviteMatch = rawInput.match(/(?:cakmadc:\/\/|çakmadc:\/\/|\/davet\/|\/invite\/)([a-zA-Z0-9_-]{4,32})/i);
+        const looksLikeUrl = /(?:https?:\/\/|cakmadc:\/\/|çakmadc:\/\/|onrender\.com|\/davet\/|\/invite\/)/i.test(rawInput);
+        const candidateCode = urlInviteMatch ? urlInviteMatch[1] : (!/\s/.test(rawInput) && rawInput.length >= 6 && rawInput.length <= 24 ? rawInput : '');
+        if (candidateCode && store.findActiveInvite(candidateCode)) {
+          const joined = store.redeemInvite(candidateCode, selfUser.id);
+          if (joined.ok) {
+            enterServerRoom(joined.server.id, null, 0, false, false);
+            sendJson(ws, { type: 'notice', message: `Bu bir davet koduydu — yeni sunucu açmak yerine "${joined.server.name}" sunucusuna katıldın!` });
+            return;
+          }
+        }
+        if (looksLikeUrl) {
+          sendJson(ws, { type: 'error', message: 'Bu bir davet linki gibi görünüyor! Sunucu kurmak yerine "Davetle Katıl" sekmesinden katıl.' });
+          return;
+        }
+
+        const name = sanitizeTitle(rawInput);
         if (!name) { sendJson(ws, { type: 'error', message: 'Sunucu adı yazmalısın.' }); return; }
         const icon = sanitizeAvatar(data.icon);
         const srv = store.createNewServer({ ownerId: selfUser.id, name, icon });

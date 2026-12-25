@@ -663,6 +663,16 @@ function createDatabase(options = {}) {
     return stmts.getAttachment.get(id);
   }
 
+  function findActiveInvite(rawCode) {
+    const clean = String(rawCode || '').trim().replace(/[^a-zA-Z0-9_-]/g, '');
+    if (clean.length < 4) return null;
+    const inv = stmts.getInvite.get(clean);
+    if (!inv || inv.revoked) return null;
+    if (inv.expires_at && inv.expires_at < Date.now()) return null;
+    if (inv.max_uses && inv.uses >= inv.max_uses) return null;
+    return inv;
+  }
+
   function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {} }) {
     if (!userId || !sessionToken || !/^u_[a-f0-9]{8,32}$/.test(userId) || String(sessionToken).length < 16) {
       return { ok: false, error: 'Geçersiz yedek verisi.' };
@@ -670,7 +680,12 @@ function createDatabase(options = {}) {
     const existingUser = stmts.getUser.get(userId);
     const existingSess = verifySession(sessionToken);
     if (existingUser && !existingSess) {
-      return { ok: false, error: 'Kimlik doğrulaması başarısız.' };
+      // Başka bir üyenin mesaj yedeği bu userId için oturumsuz yer tutucu satır açmış olabilir;
+      // eğer hesabın hiç aktif oturumu yoksa kullanıcının kendi yedeğiyle hesabını sahiplenmesine izin ver.
+      const activeSessions = db.prepare('SELECT COUNT(*) AS c FROM sessions WHERE user_id = ? AND revoked = 0').get(userId)?.c || 0;
+      if (activeSessions > 0) {
+        return { ok: false, error: 'Kimlik doğrulaması başarısız.' };
+      }
     }
 
     const now = Date.now();
@@ -679,6 +694,8 @@ function createDatabase(options = {}) {
     try {
       if (!existingUser) {
         stmts.insertUser.run(userId, String(name || 'Kullanıcı').slice(0, 24), String(avatar || ''), now, now);
+      } else if (!existingSess) {
+        stmts.updateUserProfile.run(String(name || existingUser.name || 'Kullanıcı').slice(0, 24), String(avatar || existingUser.avatar || ''), now, userId);
       }
       if (!existingSess) {
         db.prepare('INSERT OR IGNORE INTO sessions (token_hash, user_id, created_at, last_used_at, revoked) VALUES (?, ?, ?, ?, 0)')
@@ -690,11 +707,17 @@ function createDatabase(options = {}) {
         const sid = String(srv?.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
         if (!sid) continue;
         const exSrv = stmts.getServer.get(sid);
+        const claimedOwnerId = (!srv.isOwner && typeof srv.ownerId === 'string' && /^u_[a-f0-9]{8,32}$/.test(srv.ownerId))
+          ? srv.ownerId
+          : userId;
         if (!exSrv) {
+          if (claimedOwnerId !== userId && !stmts.getUser.get(claimedOwnerId)) {
+            stmts.insertUser.run(claimedOwnerId, 'Kurucu', '', now, now);
+          }
           const sName = String(srv.name || 'ÇakmaDC Sunucusu').slice(0, 28);
           const sIcon = typeof srv.icon === 'string' && srv.icon.startsWith('data:image/') && srv.icon.length <= 140 * 1024 ? srv.icon : '';
           const initInvite = generateInviteCode(10);
-          stmts.insertServer.run(sid, sName, sIcon, userId, initInvite, now);
+          stmts.insertServer.run(sid, sName, sIcon, claimedOwnerId, initInvite, now);
           stmts.insertRole.run(`${sid}:owner`, sid, 'Kurucu', PERM_OWNER_ALL, 100);
           stmts.insertRole.run(`${sid}:member`, sid, 'Üye', PERM_MEMBER_DEFAULT, 50);
           const tChs = Array.isArray(srv.textChannels) && srv.textChannels.length > 0
@@ -711,8 +734,13 @@ function createDatabase(options = {}) {
             const cid = String(c.id || 'sesli-sohbet').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) || 'sesli-sohbet';
             stmts.insertChannel.run(sid, cid, String(c.name || cid).slice(0, 28), 'voice', c.locked || idx === 0 ? 1 : 0, PERM_VIEW_HISTORY, tChs.length + idx);
           });
-          stmts.insertMembership.run(sid, userId, `${sid}:owner`, now);
-          stmts.insertInvite.run(initInvite, sid, userId, now, now + 30 * 24 * 3600 * 1000, null);
+          if (claimedOwnerId !== userId) {
+            stmts.insertMembership.run(sid, claimedOwnerId, `${sid}:owner`, now);
+            stmts.insertMembership.run(sid, userId, `${sid}:member`, now);
+          } else {
+            stmts.insertMembership.run(sid, userId, `${sid}:owner`, now);
+          }
+          stmts.insertInvite.run(initInvite, sid, claimedOwnerId, now, now + 30 * 24 * 3600 * 1000, null);
           restoredServers++;
         } else if (!stmts.getMembership.get(sid, userId)) {
           stmts.insertMembership.run(sid, userId, exSrv.owner_id === userId ? `${sid}:owner` : `${sid}:member`, now);
@@ -784,6 +812,7 @@ function createDatabase(options = {}) {
     getOlderMessages,
     getMissedMessages,
     saveAttachmentRecord,
+    findActiveInvite,
     restoreClientBackup,
     getAttachment: (id) => stmts.getAttachment.get(id) || null,
     getStats: () => stmts.countStats.get(),
