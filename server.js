@@ -820,21 +820,57 @@ function createSeseGelServer(options = {}) {
 
       // ---- VOICE & STREAM CONTROLS (WORK ACROSS SERVERS!) ----
       if (data.type === 'join-channel') {
+        const joinId = data.joinId != null ? data.joinId : null;
         const targetSid = sanitizeId(data.serverId) || selfConn.viewServerId;
-        if (!targetSid) return;
+        if (!targetSid) {
+          sendJson(ws, { type: 'voice-join-error', joinId, message: 'Sunucu bulunamadı.' });
+          return;
+        }
         const memCheck = store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY);
-        if (!memCheck.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: memCheck.reason }); return; }
+        if (!memCheck.ok) {
+          sendJson(ws, { type: 'voice-join-error', joinId, code: 'FORBIDDEN', message: memCheck.reason });
+          return;
+        }
 
         const { voiceChannels } = store.getServerChannels(targetSid);
         const reqCh = sanitizeId(data.channelId);
         const target = voiceChannels.find((c) => c.id === reqCh) || voiceChannels[0];
-        if (!target) return;
+        if (!target) {
+          sendJson(ws, { type: 'voice-join-error', joinId, message: 'Ses kanalı bulunamadı.' });
+          return;
+        }
+
+        // IDEMPOTENT JOIN: if this user is ALREADY in this exact (serverId, channelId),
+        // do NOT duplicate membership or re-broadcast member-moved to other peers!
+        if (selfConn.voiceServerId === targetSid && selfConn.voiceChannelId === target.id) {
+          const peersInCh = [];
+          for (const m of liveUsers.values()) {
+            if (m.user.id !== selfUser.id && m.voiceServerId === targetSid && m.voiceChannelId === target.id) {
+              peersInCh.push(serializeConnForServer(m, targetSid));
+            }
+          }
+          const srvObj = store.getServer(targetSid);
+          sendJson(ws, {
+            type: 'voice-joined',
+            joinId,
+            alreadyJoined: true,
+            serverId: targetSid,
+            serverName: srvObj ? srvObj.name : '',
+            channelId: target.id,
+            channelName: target.name,
+            peers: peersInCh,
+          });
+          return;
+        }
 
         let count = 0;
         for (const m of liveUsers.values()) {
           if (m.user.id !== selfUser.id && m.voiceServerId === targetSid && m.voiceChannelId === target.id) count++;
         }
-        if (count >= MAX_PEERS_PER_CHANNEL) { sendJson(ws, { type: 'error', message: 'Ses kanalı dolu.' }); return; }
+        if (count >= MAX_PEERS_PER_CHANNEL) {
+          sendJson(ws, { type: 'voice-join-error', joinId, message: 'Ses kanalı dolu.' });
+          return;
+        }
 
         // If switching voice from a DIFFERENT server, cleanly leave the old voice server first
         let fromChannelId = null;
@@ -846,6 +882,13 @@ function createSeseGelServer(options = {}) {
             const pw = selfConn.watchingPeerId;
             selfConn.watchingPeerId = null;
             notifyWatcherCount(targetSid, pw);
+          }
+          if (fromChannelId && fromChannelId !== target.id) {
+            for (const other of liveUsers.values()) {
+              if (other.voiceServerId === targetSid && other.watchingPeerId === selfUser.id) {
+                other.watchingPeerId = null;
+              }
+            }
           }
         }
 
@@ -868,6 +911,8 @@ function createSeseGelServer(options = {}) {
         const srvObj = store.getServer(targetSid);
         sendJson(ws, {
           type: 'voice-joined',
+          joinId,
+          alreadyJoined: false,
           serverId: targetSid,
           serverName: srvObj ? srvObj.name : '',
           channelId: target.id,
@@ -1179,7 +1224,7 @@ function createSeseGelServer(options = {}) {
         const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
         const auth = store.canAccessChannel(currentServerId, selfUser.id, chId, PERM_SEND_MESSAGES);
         if (!auth.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason }); return; }
-        const text = typeof data.text === 'string' ? data.text.trim().slice(0, 600) : '';
+        const text = typeof data.text === 'string' ? data.text.trim().slice(0, 5000) : '';
         const attId = data.attachment && typeof data.attachment.id === 'string' && /^[a-f0-9]{8,24}$/.test(data.attachment.id)
           ? data.attachment.id
           : null;

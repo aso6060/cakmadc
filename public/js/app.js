@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=17';
-import { WebRTCMesh } from './webrtc.js?v=17';
-import { MusicPlayer } from './music-player.js?v=17';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=19';
+import { WebRTCMesh } from './webrtc.js?v=19';
+import { MusicPlayer } from './music-player.js?v=19';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -290,6 +290,16 @@ function fileExtLabel(name) {
   return m ? m[1].toUpperCase() : 'DOSYA';
 }
 
+// Single synchronous voice connection state machine (ref-style lock, never depends on async UI!)
+const voiceConn = {
+  status: 'idle', // 'idle' | 'connecting' | 'connected' | 'disconnecting'
+  token: 0,
+  targetServerId: null,
+  targetChannelId: null,
+  joinTimer: null,
+  reconnectTarget: null, // { serverId, channelId } preserved only across unexpected WS drop
+};
+
 const state = {
   session: null, // { userId, sessionToken }
   connectedServer: false,
@@ -574,11 +584,24 @@ function updateControlsUI() {
   els.btnScreen.innerHTML = `${ICONS.screen} <span>${state.screenOn ? 'Yayını Durdur' : 'Ekran Paylaş'}</span>`;
   els.btnScreen.classList.toggle('active-on', state.screenOn);
 
-  const inVoice = Boolean(state.activeChannelId && state.voiceServerId);
-  els.voiceBar.classList.toggle('hidden', !inVoice);
+  const isConnecting = voiceConn.status === 'connecting';
+  const isDisconnecting = voiceConn.status === 'disconnecting';
+  const inVoice = Boolean(voiceConn.status === 'connected' && state.activeChannelId && state.voiceServerId);
+  els.voiceBar.classList.toggle('hidden', !inVoice && !isConnecting);
   els.activeVoicePill.classList.toggle('hidden', !inVoice);
+  els.btnLeaveVoice.disabled = isDisconnecting;
 
-  if (inVoice) {
+  const voiceStrongEl = els.voiceBar.querySelector('.voice-status-top strong');
+  if (voiceStrongEl) {
+    voiceStrongEl.textContent = isConnecting ? 'Bağlanıyor...' : isDisconnecting ? 'Ayrılıyor...' : 'Ses Bağlı';
+  }
+
+  if (isConnecting) {
+    const ch = voiceConn.targetServerId === state.groupId ? state.channels.find((c) => c.id === voiceConn.targetChannelId) : null;
+    els.voiceChSub.textContent = (ch ? ch.name : voiceConn.targetChannelId) || 'Ses Kanalı';
+    els.voiceChSub.classList.remove('clickable');
+    els.sbSub.textContent = 'Bağlanıyor...';
+  } else if (inVoice) {
     const sameServer = state.voiceServerId === state.groupId;
     const ch = sameServer ? state.channels.find((c) => c.id === state.activeChannelId) : null;
     const chName = (ch ? ch.name : state.voiceChannelName) || state.activeChannelId;
@@ -1476,23 +1499,26 @@ function renderChannels() {
   renderTextChannels();
   const frag = document.createDocumentFragment();
 
+  const voiceBusy = voiceConn.status === 'connecting' || voiceConn.status === 'disconnecting';
   for (const ch of state.channels) {
     const inCh = [];
     for (const m of state.members.values()) if (m.channelId === ch.id) inCh.push(m);
-    const active = state.voiceServerId === state.groupId && state.activeChannelId === ch.id;
+    const active = voiceConn.status === 'connected' && state.voiceServerId === state.groupId && state.activeChannelId === ch.id;
+    const connectingHere = voiceConn.status === 'connecting' && voiceConn.targetServerId === state.groupId && voiceConn.targetChannelId === ch.id;
 
     const block = document.createElement('div');
     block.className = 'channel-block';
 
     const row = document.createElement('div');
-    row.className = `channel-row${active ? ' active' : ''}`;
+    row.className = `channel-row${active ? ' active' : ''}${connectingHere ? ' is-connecting' : ''}${voiceBusy ? ' is-busy' : ''}`;
+    row.setAttribute('aria-disabled', voiceBusy ? 'true' : 'false');
     row.innerHTML = `
       <div class="channel-row-left">
         <span class="channel-speaker">${ICONS.speaker}</span>
         <span class="channel-title">${escapeHtml(ch.name)}</span>
       </div>
       <div class="channel-row-right">
-        <span class="channel-count">${inCh.length}/${state.maxPeersPerChannel}</span>
+        <span class="channel-count">${connectingHere ? '...' : `${inCh.length}/${state.maxPeersPerChannel}`}</span>
       </div>`;
 
     if (state.isOwner && !ch.locked && inCh.length === 0) {
@@ -1514,9 +1540,9 @@ function renderChannels() {
     }
 
     row.addEventListener('click', () => {
-      if (state.voiceServerId !== state.groupId || state.activeChannelId !== ch.id) {
-        joinVoiceChannel(ch.id, state.groupId);
-      }
+      if (voiceConn.status === 'connecting' || voiceConn.status === 'disconnecting') return;
+      if (voiceConn.status === 'connected' && state.voiceServerId === state.groupId && state.activeChannelId === ch.id) return;
+      joinVoiceChannel(ch.id, state.groupId);
     });
     block.appendChild(row);
 
@@ -1762,15 +1788,23 @@ function sendSelfState() {
 async function ensureMic() {
   audioEngine.ensureContext();
   await audioEngine._ensureWorklets();
-  if (state.micReady) return;
+  if (state.micReady && audioEngine.rawMicStream && audioEngine.rawMicStream.getAudioTracks().some((t) => t.readyState === 'live')) {
+    return true;
+  }
+  state.micReady = false;
   try {
-    await audioEngine.initMicrophone();
-    state.micReady = true;
-    await populateDevices();
+    const track = await audioEngine.initMicrophone();
+    if (track) {
+      state.micReady = true;
+      await populateDevices();
+      return true;
+    }
+    return false;
   } catch {
     showToast('Mikrofon izni alınamadı — dinleme modundasın', 'error');
     state.muted = true;
     audioEngine.setMuted(true);
+    return false;
   }
 }
 
@@ -1919,74 +1953,42 @@ function setupMesh() {
   };
 }
 
-async function joinVoiceChannel(channelId, targetServerId = null) {
-  if (!state.connectedServer) return;
-  const srvId = targetServerId || state.groupId;
-  if (!srvId) return;
-  const wasInVoice = Boolean(state.activeChannelId);
-  audioEngine.ensureContext();
-  audioEngine.unlockAllPeerAudio();
-  if (!wasInVoice && audioEngine.settings.joinMuted && !state.muted) {
-    state.muted = true;
-    audioEngine.setMuted(true);
+// Single idempotent voice cleanup (safe to call on leave, switch, error, WS close, unload, or repeatedly)
+function cleanupVoiceSession({ releaseMic = true, resetContext = true, notifyServer = false, keepConnectingTarget = false } = {}) {
+  if (voiceConn.joinTimer) {
+    clearTimeout(voiceConn.joinTimer);
+    voiceConn.joinTimer = null;
   }
-  await ensureMic();
-  audioEngine.setMeterActive(true);
-
-  if (mesh) mesh.closeAll();
-  stopLocalMusic();
-  audioEngine.clearAllRelayAudio();
-  state.relayVideoStreams.clear();
-  state.streamWatcherCount = 0;
-  stopWatchingStream(false);
-  for (const m of state.voicePeers.values()) {
-    audioEngine.detachPeerAudio(m.id);
-    m.videos?.clear?.();
-    m.stats = null;
-    m.p2pAudioFlowing = false;
-    m.usingRelay = false;
+  if (notifyServer) {
+    wsSend({ type: 'leave-channel' });
   }
-  state.voicePeers.clear();
-  audioEngine.setRelayTransport(false);
-  if (!mesh) setupMesh();
-
-  wsSend({
-    type: 'join-channel',
-    serverId: srvId,
-    channelId,
-    muted: state.muted,
-    deafened: state.deafened,
-    camOn: state.camOn,
-    screenOn: state.screenOn,
-    camStreamId: state.localCamStream ? state.localCamStream.id : null,
-    screenStreamId: state.localScreenStream ? state.localScreenStream.id : null,
-  });
-}
-
-function leaveVoiceChannel(playSfx = true) {
-  if (!state.activeChannelId && !state.voiceServerId) return;
-  if (playSfx) audioEngine.playSound('leave');
-  wsSend({ type: 'leave-channel' });
   stopCamera();
   stopScreenShare();
   stopVideoRelaySender();
   state.streamWatcherCount = 0;
   stopWatchingStream(false);
-  if (mesh) mesh.closeAll();
   stopLocalMusic();
-  audioEngine.clearAllRelayAudio();
-  state.relayVideoStreams.clear();
+
+  if (mesh) {
+    mesh.destroy();
+    mesh = null;
+  }
+
   for (const m of state.voicePeers.values()) {
-    audioEngine.detachPeerAudio(m.id);
     m.videos?.clear?.();
+    m.screenAudioStream = null;
     m.stats = null;
     m.p2pAudioFlowing = false;
     m.usingRelay = false;
   }
   state.voicePeers.clear();
-  audioEngine.setRelayTransport(false);
-  if (els.modal.classList.contains('hidden')) {
-    audioEngine.releaseMicrophone();
+  state.relayVideoStreams.clear();
+
+  const modalClosed = els.modal.classList.contains('hidden');
+  const shouldReleaseMic = Boolean(releaseMic && modalClosed);
+  const shouldResetCtx = Boolean(resetContext && shouldReleaseMic);
+  audioEngine.cleanupVoice({ releaseMic: shouldReleaseMic, resetContext: shouldResetCtx });
+  if (shouldReleaseMic) {
     state.micReady = false;
   }
 
@@ -2001,11 +2003,113 @@ function leaveVoiceChannel(playSfx = true) {
   state.voiceServerName = '';
   state.voiceChannelName = '';
   state.speaking = false;
-  stopLocalMusic();
+
+  if (!keepConnectingTarget) {
+    voiceConn.targetServerId = null;
+    voiceConn.targetChannelId = null;
+    voiceConn.status = 'idle';
+  }
+
   updateControlsUI();
   updatePingUI();
   renderMembers();
   renderStreamStage();
+}
+
+async function joinVoiceChannel(channelId, targetServerId = null) {
+  if (!state.connectedServer || !ws || ws.readyState !== WebSocket.OPEN) return;
+  const srvId = targetServerId || state.groupId;
+  if (!srvId || !channelId) return;
+
+  // Synchronous state-machine guard (blocks rapid multi-clicks & duplicate joins immediately!)
+  if (voiceConn.status === 'disconnecting') return;
+  if (voiceConn.status === 'connecting' && voiceConn.targetServerId === srvId && voiceConn.targetChannelId === channelId) return;
+  if (voiceConn.status === 'connected' && state.voiceServerId === srvId && state.activeChannelId === channelId) return;
+
+  const myToken = ++voiceConn.token;
+  const wasInVoice = voiceConn.status === 'connected' && Boolean(state.activeChannelId);
+  voiceConn.reconnectTarget = null;
+  voiceConn.status = 'connecting';
+  voiceConn.targetServerId = srvId;
+  voiceConn.targetChannelId = channelId;
+
+  // Clean up any previous peers/streams/relays before starting the new join
+  cleanupVoiceSession({
+    releaseMic: false,
+    resetContext: false,
+    notifyServer: false,
+    keepConnectingTarget: true,
+  });
+
+  try {
+    audioEngine.ensureContext();
+    audioEngine.unlockAllPeerAudio();
+    if (!wasInVoice && audioEngine.settings.joinMuted && !state.muted) {
+      state.muted = true;
+      audioEngine.setMuted(true);
+    }
+    await ensureMic();
+
+    // Cancelled while awaiting mic/worklets (user left, switched channels, or WS dropped)?
+    if (myToken !== voiceConn.token || voiceConn.status !== 'connecting' || !ws || ws.readyState !== WebSocket.OPEN) {
+      if (voiceConn.status === 'idle') {
+        cleanupVoiceSession({ releaseMic: true, resetContext: true, notifyServer: false });
+      }
+      return;
+    }
+
+    audioEngine.setMeterActive(true);
+    setupMesh();
+
+    // Safety timeout in case server drops the join-channel request
+    voiceConn.joinTimer = setTimeout(() => {
+      if (voiceConn.token === myToken && voiceConn.status === 'connecting') {
+        voiceConn.token++;
+        cleanupVoiceSession({ releaseMic: true, resetContext: true, notifyServer: true });
+        showToast('Ses kanalına bağlanma zaman aşımına uğradı', 'error');
+      }
+    }, 10000);
+
+    wsSend({
+      type: 'join-channel',
+      joinId: myToken,
+      serverId: srvId,
+      channelId,
+      muted: state.muted,
+      deafened: state.deafened,
+      camOn: state.camOn,
+      screenOn: state.screenOn,
+      camStreamId: state.localCamStream ? state.localCamStream.id : null,
+      screenStreamId: state.localScreenStream ? state.localScreenStream.id : null,
+    });
+  } catch {
+    if (voiceConn.token === myToken) {
+      voiceConn.token++;
+      cleanupVoiceSession({ releaseMic: true, resetContext: true, notifyServer: false });
+    }
+  }
+}
+
+function leaveVoiceChannel(playSfx = true) {
+  if (voiceConn.status === 'disconnecting') return;
+  if (voiceConn.status === 'idle' && !state.activeChannelId && !state.voiceServerId) return;
+
+  const wasConnected = voiceConn.status === 'connected' && Boolean(state.activeChannelId);
+  voiceConn.reconnectTarget = null;
+  voiceConn.token++; // Immediately invalidates any in-flight async joinVoiceChannel!
+  voiceConn.status = 'disconnecting';
+  updateControlsUI();
+
+  cleanupVoiceSession({
+    releaseMic: true,
+    resetContext: true,
+    notifyServer: true,
+    keepConnectingTarget: false,
+  });
+
+  if (playSfx && wasConnected) {
+    audioEngine.playSound('leave');
+  }
 }
 
 // ===================== MUSIC BOT UI, SYNC & COMMANDS =====================
@@ -2573,8 +2677,10 @@ function openWs() {
       schedulePcBackupSave(true);
 
       // Eğer ağ kopup geri geldiyse (sunucu voiceState=null iken istemcide aktif ses vardı), önceki ses kanalına geri dön
-      if (!msg.voiceState && prevVoiceSrv && prevVoiceCh && state.servers.some((s) => s.id === prevVoiceSrv)) {
-        joinVoiceChannel(prevVoiceCh, prevVoiceSrv);
+      const recTarget = voiceConn.reconnectTarget;
+      voiceConn.reconnectTarget = null;
+      if (!msg.voiceState && recTarget && voiceConn.status === 'idle' && state.servers.some((s) => s.id === recTarget.serverId)) {
+        joinVoiceChannel(recTarget.channelId, recTarget.serverId);
       }
     } else if (msg.type === 'registered-members-updated') {
       if (msg.serverId !== state.groupId) return;
@@ -2649,7 +2755,28 @@ function openWs() {
       state.streamWatcherCount = Number(msg.count) || 0;
       syncVideoRelaySender();
       if (state.watchingPeerId === state.selfId) renderStreamStage();
+    } else if (msg.type === 'voice-join-error') {
+      if (msg.joinId == null || msg.joinId === voiceConn.token) {
+        voiceConn.token++;
+        cleanupVoiceSession({ releaseMic: true, resetContext: true, notifyServer: false });
+        showToast(msg.message || 'Ses kanalına katılınamadı', 'error');
+      }
     } else if (msg.type === 'voice-joined') {
+      const isStaleJoin =
+        voiceConn.status !== 'connecting' ||
+        (msg.joinId != null && msg.joinId !== voiceConn.token) ||
+        (voiceConn.targetServerId && msg.serverId && msg.serverId !== voiceConn.targetServerId) ||
+        (voiceConn.targetChannelId && msg.channelId !== voiceConn.targetChannelId);
+      if (isStaleJoin) {
+        if (voiceConn.status === 'idle') wsSend({ type: 'leave-channel' });
+        return;
+      }
+
+      if (voiceConn.joinTimer) {
+        clearTimeout(voiceConn.joinTimer);
+        voiceConn.joinTimer = null;
+      }
+      voiceConn.status = 'connected';
       state.voiceServerId = msg.serverId || state.groupId;
       state.voiceServerName = msg.serverName || state.servers.find((s) => s.id === state.voiceServerId)?.name || state.serverName;
       state.activeChannelId = msg.channelId;
@@ -2681,6 +2808,7 @@ function openWs() {
       if (!mesh) setupMesh();
       mesh.setSelfId(state.selfId);
       for (const p of msg.peers || []) {
+        if (p.id === state.selfId) continue;
         const peerObj = { ...p, videos: new Map(), stats: null };
         state.voicePeers.set(p.id, peerObj);
         if (state.voiceServerId === state.groupId) {
@@ -2689,7 +2817,7 @@ function openWs() {
           const regP = state.registeredMembers.get(p.id);
           if (regP) Object.assign(regP, p, { online: true });
         }
-        mesh.createPeer(p.id);
+        mesh.createPeer(p.id, { replaceExisting: true });
       }
       updateControlsUI();
       updateRelayState();
@@ -2701,7 +2829,9 @@ function openWs() {
       } else {
         renderStreamStage();
       }
-      audioEngine.playSound('join');
+      if (!msg.alreadyJoined) {
+        audioEngine.playSound('join');
+      }
     } else if (msg.type === 'member-joined') {
       const m = msg.member;
       if (!msg.serverId || msg.serverId === state.groupId) {
@@ -2726,24 +2856,29 @@ function openWs() {
         if (reg) Object.assign(reg, m, { online: true });
       }
 
-      if (isVoiceSrv && state.activeChannelId) {
+      if (isVoiceSrv && voiceConn.status === 'connected' && state.activeChannelId && m.id !== state.selfId) {
         if (msg.toChannelId === state.activeChannelId) {
-          const vp = state.voicePeers.get(m.id);
-          if (vp) Object.assign(vp, m);
+          const existingVp = state.voicePeers.get(m.id);
+          const alreadyHere = Boolean(existingVp && existingVp.channelId === state.activeChannelId);
+          if (existingVp) Object.assign(existingVp, m);
           else state.voicePeers.set(m.id, { ...m, videos: new Map(), stats: null });
-          if (!mesh) setupMesh();
-          mesh.createPeer(m.id);
-          audioEngine.playSound('join');
+          if (!alreadyHere) {
+            if (!mesh) setupMesh();
+            mesh.createPeer(m.id, { replaceExisting: true });
+            audioEngine.playSound('join');
+          }
         }
         if (msg.fromChannelId === state.activeChannelId && msg.toChannelId !== state.activeChannelId) {
+          const wasTracked = state.voicePeers.has(m.id);
           mesh?.removePeer(m.id);
           audioEngine.detachPeerAudio(m.id);
           state.relayVideoStreams.delete(`${m.id}:1`);
           state.relayVideoStreams.delete(`${m.id}:2`);
           const vp = state.voicePeers.get(m.id);
-          if (vp) { vp.videos?.clear?.(); vp.stats = null; vp.p2pAudioFlowing = false; vp.usingRelay = false; }
+          if (vp) { vp.videos?.clear?.(); vp.screenAudioStream = null; vp.stats = null; vp.p2pAudioFlowing = false; vp.usingRelay = false; }
           state.voicePeers.delete(m.id);
-          audioEngine.playSound('leave');
+          if (state.watchingPeerId === m.id) stopWatchingStream(false);
+          if (wasTracked) audioEngine.playSound('leave');
         }
         updateRelayState();
         updatePingUI();
@@ -2774,6 +2909,7 @@ function openWs() {
         state.relayVideoStreams.delete(`${msg.peerId}:2`);
         mesh?.removePeer(msg.peerId);
         audioEngine.detachPeerAudio(msg.peerId);
+        if (state.watchingPeerId === msg.peerId) stopWatchingStream(false);
         audioEngine.playSound('leave');
         updateRelayState();
         updatePingUI();
@@ -2854,7 +2990,7 @@ function openWs() {
       renderChannels();
       schedulePcBackupSave(true);
     } else if (msg.type === 'signal') {
-      if (state.activeChannelId && (!msg.serverId || msg.serverId === state.voiceServerId)) {
+      if (voiceConn.status === 'connected' && state.activeChannelId && (!msg.serverId || msg.serverId === state.voiceServerId)) {
         if (!mesh) setupMesh();
         await mesh.handleSignal(msg.from, msg);
       }
@@ -2873,7 +3009,16 @@ function openWs() {
     if (sock !== ws) return;
     ws = null;
     clearInterval(wsPingTimer);
-    if (stopRetry || ev?.code === 4001 || ev?.code === 4003) return;
+    // Clean up all voice/WebRTC/audio resources on disconnect so zero zombie audio or peers persist!
+    if (voiceConn.status === 'connected' && state.voiceServerId && state.activeChannelId) {
+      voiceConn.reconnectTarget = { serverId: state.voiceServerId, channelId: state.activeChannelId };
+    }
+    voiceConn.token++;
+    cleanupVoiceSession({ releaseMic: true, resetContext: true, notifyServer: false });
+    if (stopRetry || ev?.code === 4001 || ev?.code === 4003) {
+      voiceConn.reconnectTarget = null;
+      return;
+    }
     // İnternet yoksa veya sunucu geçici kapalıysa asla isim ekranına atma — yeniden bağlan!
     scheduleReconnect();
   };
@@ -3326,7 +3471,7 @@ function insertEmojiIntoChat(emoji) {
   if (!input) return;
   const start = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
   const end = typeof input.selectionEnd === 'number' ? input.selectionEnd : input.value.length;
-  const nextVal = (input.value.slice(0, start) + emoji + input.value.slice(end)).slice(0, 600);
+  const nextVal = (input.value.slice(0, start) + emoji + input.value.slice(end)).slice(0, 5000);
   input.value = nextVal;
   const nextPos = Math.min(nextVal.length, start + emoji.length);
   input.focus();
@@ -4833,6 +4978,8 @@ function bindEvents() {
   });
   window.addEventListener('beforeunload', () => {
     savePcBackupNow();
+    voiceConn.token++;
+    cleanupVoiceSession({ releaseMic: true, resetContext: true, notifyServer: true });
     state.connectedServer = false;
     if (ws) {
       ws.onclose = null;

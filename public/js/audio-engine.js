@@ -386,6 +386,8 @@ export class AudioEngine {
     this.ctx = null;
     this.workletLoaded = false;
     this.workletLoading = null;
+    this._micInitSeq = 0;
+    this._micInitPromise = null;
 
     this.rawMicStream = null;
     this.micSource = null;
@@ -576,8 +578,10 @@ export class AudioEngine {
   }
 
   async initMicrophone() {
+    const seq = ++this._micInitSeq;
     this.ensureContext();
     await this._ensureWorklets();
+    if (seq !== this._micInitSeq) return null;
     this._stopRawMic();
     const ns = this.settings.noiseSuppressionMode !== 'off';
     const c = {
@@ -589,16 +593,26 @@ export class AudioEngine {
     if (this.settings.inputDeviceId && this.settings.inputDeviceId !== 'default') {
       c.deviceId = { ideal: this.settings.inputDeviceId };
     }
+    let stream;
     try {
-      this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: c, video: false });
+      stream = await navigator.mediaDevices.getUserMedia({ audio: c, video: false });
     } catch (err) {
+      if (seq !== this._micInitSeq) return null;
       if (c.deviceId) {
         delete c.deviceId;
-        this.rawMicStream = await navigator.mediaDevices.getUserMedia({ audio: c, video: false });
+        stream = await navigator.mediaDevices.getUserMedia({ audio: c, video: false });
       } else {
         throw err;
       }
     }
+    // If cancelled by a newer init or cleanupVoice/releaseMicrophone while getUserMedia was pending,
+    // immediately stop all tracks so no zombie microphone stream leaks!
+    if (seq !== this._micInitSeq || !this.ctx || this.ctx.state === 'closed') {
+      stream.getTracks().forEach((t) => t.stop());
+      return null;
+    }
+    this._stopRawMic();
+    this.rawMicStream = stream;
     this._buildInputGraph();
     this.setMeterActive(true);
     return this.getProcessedTrack();
@@ -616,6 +630,7 @@ export class AudioEngine {
   }
 
   releaseMicrophone() {
+    this._micInitSeq++;
     this.setRelayTransport(false, null);
     this.setMeterActive(false);
     this.setTestLoopback(false);
@@ -629,8 +644,71 @@ export class AudioEngine {
     this.suspendIfIdle(600);
   }
 
+  detachAllPeers() {
+    for (const pid of Array.from(this.peerOutputs.keys())) {
+      this._detachDirectPeerAudio(pid);
+    }
+    for (const pid of Array.from(this.streamOutputs.keys())) {
+      this._detachDirectStreamAudio(pid);
+    }
+    this.clearAllRelayAudio();
+  }
+
+  // Idempotent complete voice teardown (safe to call multiple times)
+  cleanupVoice({ releaseMic = true, resetContext = false } = {}) {
+    this.stopScreenAudioRelay();
+    this.setRelayTransport(false, null);
+    this.detachAllPeers();
+    if (releaseMic) {
+      this._micInitSeq++;
+      this.setMeterActive(false);
+      this.setTestLoopback(false);
+      if (this.pttReleaseTimer) {
+        clearTimeout(this.pttReleaseTimer);
+        this.pttReleaseTimer = null;
+      }
+      this.pttPressed = false;
+      this.externalPttActive = false;
+      this._stopRawMic();
+      this.isSpeaking = false;
+    }
+    if (resetContext && releaseMic && this.ctx) {
+      this._cancelIdleSuspend();
+      try { this.captureWorklet?.disconnect(); } catch {}
+      try { this.playbackWorklet?.disconnect(); } catch {}
+      try { this.highpass?.disconnect(); } catch {}
+      try { this.lowpass?.disconnect(); } catch {}
+      try { this.compressor?.disconnect(); } catch {}
+      try { this.analyser?.disconnect(); } catch {}
+      try { this.gateGain?.disconnect(); } catch {}
+      try { this.inputGain?.disconnect(); } catch {}
+      try { this.testGain?.disconnect(); } catch {}
+      try { this.destNode?.disconnect?.(); } catch {}
+      const oldCtx = this.ctx;
+      this.ctx = null;
+      this.workletLoaded = false;
+      this.workletLoading = null;
+      this.captureWorklet = null;
+      this.playbackWorklet = null;
+      this.highpass = null;
+      this.lowpass = null;
+      this.compressor = null;
+      this.analyser = null;
+      this.gateGain = null;
+      this.inputGain = null;
+      this.destNode = null;
+      this.testGain = null;
+      this.processedStream = null;
+      this._meterBuf = null;
+      try { oldCtx.close().catch(() => {}); } catch {}
+    } else if (releaseMic) {
+      this.suspendIfIdle(300);
+    }
+  }
+
   _buildInputGraph() {
     const ctx = this.ctx;
+    if (!ctx || ctx.state === 'closed') return;
     if (!this.highpass) {
       this.highpass = ctx.createBiquadFilter();
       this.highpass.type = 'highpass';
@@ -659,6 +737,11 @@ export class AudioEngine {
       this.inputGain.connect(this.testGain);
       this.testGain.connect(ctx.destination);
       this._mountCaptureWorklet();
+    }
+    // Always disconnect any prior micSource BEFORE connecting a new one!
+    if (this.micSource) {
+      try { this.micSource.disconnect(); } catch {}
+      this.micSource = null;
     }
     this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
     this.micSource.connect(this.highpass);

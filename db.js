@@ -778,7 +778,7 @@ function createDatabase(options = {}) {
               stmts.insertUser.run(authorId, String(m.name || 'Üye').slice(0, 24), '', Number(m.ts) || now, Number(m.ts) || now);
             }
             db.prepare('INSERT OR IGNORE INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
-              .run(String(m.id).slice(0, 48), sid, chId, authorId, String(m.name || 'Üye').slice(0, 24), '', String(m.text).slice(0, 600), Number(m.ts) || now);
+              .run(String(m.id).slice(0, 48), sid, chId, authorId, String(m.name || 'Üye').slice(0, 24), '', String(m.text).slice(0, 5000), Number(m.ts) || now);
           }
         }
       }

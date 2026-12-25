@@ -86,8 +86,17 @@ export class WebRTCMesh {
     } catch {}
   }
 
-  createPeer(peerId) {
-    if (this.peers.has(peerId)) return this.peers.get(peerId);
+  createPeer(peerId, { replaceExisting = false } = {}) {
+    const existing = this.peers.get(peerId);
+    if (existing) {
+      const dead =
+        replaceExisting ||
+        existing.pc.connectionState === 'closed' ||
+        existing.pc.connectionState === 'failed' ||
+        existing.pc.signalingState === 'closed';
+      if (!dead) return existing;
+      this.removePeer(peerId);
+    }
     const pc = new RTCPeerConnection({
       iceServers: this.iceServers,
       iceCandidatePoolSize: 2,
@@ -315,6 +324,9 @@ export class WebRTCMesh {
       entry.pc.oniceconnectionstatechange = null;
       entry.pc.onconnectionstatechange = null;
       entry.pc.ontrack = null;
+      for (const sender of entry.pc.getSenders?.() || []) {
+        try { entry.pc.removeTrack(sender); } catch {}
+      }
       entry.pc.close();
     } catch {}
     this.peers.delete(peerId);
