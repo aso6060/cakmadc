@@ -5,7 +5,7 @@ use std::net::{TcpListener as StdTcpListener, TcpStream as StdTcpStream};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Condvar, Mutex,
 };
 use std::time::Instant;
 use tauri::{
@@ -33,6 +33,109 @@ fn cleanup_old_update_files() {
 struct CloseToTray(Arc<AtomicBool>);
 struct CpuTracker(Mutex<HashMap<u32, (u64, Instant)>>);
 struct PendingInvite(Mutex<Option<String>>);
+
+struct MouseBind {
+    action: String,
+    vk: i32,
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    was_down: bool,
+}
+
+struct PttBind {
+    vk: i32,
+    was_down: bool,
+}
+
+struct InputWatchState {
+    mouse_binds: Vec<MouseBind>,
+    ptt: Option<PttBind>,
+}
+
+struct InputWatcher(Arc<(Mutex<InputWatchState>, Condvar)>);
+
+fn code_to_vk(code: &str) -> Option<i32> {
+    match code {
+        "MouseLeft" => Some(0x01),
+        "MouseRight" => Some(0x02),
+        "MouseMiddle" => Some(0x04),
+        "Mouse4" => Some(0x05),
+        "Mouse5" => Some(0x06),
+        "Space" => Some(0x20),
+        "Tab" => Some(0x09),
+        "CapsLock" => Some(0x14),
+        "Backquote" => Some(0xC0),
+        "Minus" => Some(0xBD),
+        "Equal" => Some(0xBB),
+        "BracketLeft" => Some(0xDB),
+        "BracketRight" => Some(0xDD),
+        "Backslash" => Some(0xDC),
+        "Semicolon" => Some(0xBA),
+        "Quote" => Some(0xDE),
+        "Comma" => Some(0xBC),
+        "Period" => Some(0xBE),
+        "Slash" => Some(0xBF),
+        "Insert" => Some(0x2D),
+        "Delete" => Some(0x2E),
+        "Home" => Some(0x24),
+        "End" => Some(0x23),
+        "PageUp" => Some(0x21),
+        "PageDown" => Some(0x22),
+        "ControlLeft" | "ControlRight" => Some(0x11),
+        "AltLeft" | "AltRight" => Some(0x12),
+        "ShiftLeft" | "ShiftRight" => Some(0x10),
+        _ => {
+            if let Some(rest) = code.strip_prefix("Key") {
+                let b = rest.as_bytes();
+                if b.len() == 1 && b[0].is_ascii_uppercase() {
+                    return Some(b[0] as i32);
+                }
+            }
+            if let Some(rest) = code.strip_prefix("Digit") {
+                let b = rest.as_bytes();
+                if b.len() == 1 && b[0].is_ascii_digit() {
+                    return Some(b[0] as i32);
+                }
+            }
+            if let Some(rest) = code.strip_prefix("Numpad") {
+                let b = rest.as_bytes();
+                if b.len() == 1 && b[0].is_ascii_digit() {
+                    return Some(0x60 + (b[0] - b'0') as i32);
+                }
+            }
+            if let Some(rest) = code.strip_prefix('F') {
+                if let Ok(n) = rest.parse::<i32>() {
+                    if (1..=12).contains(&n) {
+                        return Some(0x70 + (n - 1));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+fn parse_mouse_accel(accel: &str) -> Option<(i32, bool, bool, bool)> {
+    let mut ctrl = false;
+    let mut alt = false;
+    let mut shift = false;
+    let mut mouse_vk: Option<i32> = None;
+    for part in accel.split('+').map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        if part.eq_ignore_ascii_case("Control") || part.eq_ignore_ascii_case("Ctrl") {
+            ctrl = true;
+        } else if part.eq_ignore_ascii_case("Alt") {
+            alt = true;
+        } else if part.eq_ignore_ascii_case("Shift") {
+            shift = true;
+        } else if part.starts_with("Mouse") {
+            mouse_vk = code_to_vk(part);
+        } else {
+            return None;
+        }
+    }
+    mouse_vk.map(|vk| (vk, ctrl, alt, shift))
+}
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -93,6 +196,16 @@ fn session_file_path() -> Result<PathBuf, String> {
     let dir = base.join("com.sesegel.desktop");
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir.join("session.dpapi"))
+}
+
+fn pc_backup_file_path() -> Result<PathBuf, String> {
+    let base = std::env::var("LOCALAPPDATA")
+        .or_else(|_| std::env::var("APPDATA"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("com.sesegel.desktop");
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    Ok(dir.join("pc-backup.json"))
 }
 
 #[cfg(windows)]
@@ -206,6 +319,15 @@ mod win_native {
             dw_flags: u32,
             data_out: *mut DataBlob,
         ) -> i32;
+    }
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(v_key: i32) -> i16;
+    }
+
+    pub fn is_vk_down(vk: i32) -> bool {
+        unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
     }
 
     #[link(name = "advapi32")]
@@ -465,6 +587,7 @@ mod win_native {
     use std::time::Instant;
     pub fn dpapi_encrypt(plain: &[u8]) -> Result<Vec<u8>, String> { Ok(plain.to_vec()) }
     pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, String> { Ok(cipher.to_vec()) }
+    pub fn is_vk_down(_vk: i32) -> bool { false }
     pub fn register_custom_protocols() {}
     pub fn trim_working_set() {}
     pub fn trim_tree_working_sets() {}
@@ -522,6 +645,36 @@ fn clear_secure_session() -> Result<(), String> {
 }
 
 #[tauri::command]
+fn save_pc_backup(payload: String) -> Result<(), String> {
+    let path = pc_backup_file_path()?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, payload.as_bytes()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).or_else(|_| std::fs::write(&path, payload.as_bytes())).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn load_pc_backup() -> Result<Option<String>, String> {
+    let path = pc_backup_file_path()?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    if raw.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
+#[tauri::command]
+fn clear_pc_backup() -> Result<(), String> {
+    let path = pc_backup_file_path()?;
+    if path.exists() {
+        let _ = std::fs::remove_file(path);
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn take_pending_invite(pending: State<'_, PendingInvite>) -> Option<String> {
     pending.0.lock().unwrap().take()
 }
@@ -560,19 +713,53 @@ fn get_resource_usage(tracker: State<'_, CpuTracker>) -> ResourceSnapshot {
 }
 
 #[tauri::command]
-fn set_global_shortcuts(app: AppHandle, bindings: Vec<(String, String)>) -> Result<Vec<String>, String> {
+fn set_global_shortcuts(
+    app: AppHandle,
+    bindings: Vec<(String, String)>,
+    watcher: State<'_, InputWatcher>,
+) -> Result<Vec<String>, String> {
     let _ = app.global_shortcut().unregister_all();
     let mut failed = Vec::new();
+    let mut mouse_binds = Vec::new();
     for (action, accel) in bindings {
         let trimmed = accel.trim();
         if trimmed.is_empty() { continue; }
+        if let Some((vk, ctrl, alt, shift)) = parse_mouse_accel(trimmed) {
+            mouse_binds.push(MouseBind {
+                action,
+                vk,
+                ctrl,
+                alt,
+                shift,
+                was_down: win_native::is_vk_down(vk),
+            });
+            continue;
+        }
         let act = action.clone();
         let res = app.global_shortcut().on_shortcut(trimmed, move |ah, _, ev| {
             if ev.state() == ShortcutState::Pressed { let _ = ah.emit("global-action", &act); }
         });
         if res.is_err() { failed.push(action); }
     }
+    {
+        let (lock, cvar) = &*watcher.0;
+        let mut st = lock.lock().unwrap();
+        st.mouse_binds = mouse_binds;
+        cvar.notify_all();
+    }
     Ok(failed)
+}
+
+#[tauri::command]
+fn set_global_ptt(code: Option<String>, watcher: State<'_, InputWatcher>) {
+    let next = code.as_deref().and_then(code_to_vk).map(|vk| PttBind {
+        vk,
+        was_down: win_native::is_vk_down(vk),
+    });
+    let (lock, cvar) = &*watcher.0;
+    let mut st = lock.lock().unwrap();
+    st.ptt = next;
+    cvar.notify_all();
 }
 
 #[tauri::command]
@@ -588,6 +775,52 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
         || url.chars().any(|c| c.is_whitespace() || c.is_control())
     {
         return Err("Geçersiz güncelleme bağlantısı".into());
+    }
+
+    let is_setup_installer = url.to_ascii_lowercase().contains("setup");
+    if is_setup_installer {
+        let setup_path = std::env::temp_dir().join("CakmaDC-Setup-Update.exe");
+        let setup_dl = setup_path.clone();
+        let url_dl = url.clone();
+        tokio::task::spawn_blocking(move || -> Result<(), String> {
+            let _ = std::fs::remove_file(&setup_dl);
+            let mut cmd = std::process::Command::new("curl.exe");
+            cmd.args(["-fSL", "--retry", "2", "--connect-timeout", "15", "--max-time", "180", "-o"])
+                .arg(&setup_dl)
+                .arg(&url_dl);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
+            let status = cmd.status().map_err(|e| format!("İndirme başlatılamadı: {e}"))?;
+            if !status.success() {
+                let _ = std::fs::remove_file(&setup_dl);
+                return Err("Kurulum dosyası indirilemedi".into());
+            }
+            let meta = std::fs::metadata(&setup_dl).map_err(|e| format!("Dosya okunamadı: {e}"))?;
+            if meta.len() < 500_000 {
+                let _ = std::fs::remove_file(&setup_dl);
+                return Err("İndirilen kurulum dosyası eksik veya bozuk".into());
+            }
+            let mut head = [0u8; 2];
+            let mut f = std::fs::File::open(&setup_dl).map_err(|e| e.to_string())?;
+            std::io::Read::read_exact(&mut f, &mut head).map_err(|e| e.to_string())?;
+            if &head != b"MZ" {
+                let _ = std::fs::remove_file(&setup_dl);
+                return Err("İndirilen dosya geçerli bir Windows kurulumu değil".into());
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|e| format!("İndirme görevi hatası: {e}"))??;
+
+        std::process::Command::new(&setup_path)
+            .arg("/S")
+            .spawn()
+            .map_err(|e| format!("Güncelleme kurulumu başlatılamadı: {e}"))?;
+        app.exit(0);
+        return Ok(());
     }
 
     let exe_path = std::env::current_exe().map_err(|e| format!("Uygulama yolu alınamadı: {e}"))?;
@@ -694,13 +927,63 @@ pub fn run() {
 
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let close_pref_win = close_to_tray.clone();
+    let input_watcher = Arc::new((
+        Mutex::new(InputWatchState { mouse_binds: Vec::new(), ptt: None }),
+        Condvar::new(),
+    ));
+    let watcher_for_thread = input_watcher.clone();
 
     tauri::Builder::default()
         .manage(CloseToTray(close_to_tray))
         .manage(CpuTracker(Mutex::new(HashMap::new())))
         .manage(PendingInvite(Mutex::new(startup_invite)))
+        .manage(InputWatcher(input_watcher))
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(move |app| {
+            // Lightweight Windows global mouse-button & Push-to-Talk watcher (parks at 0% CPU when unused)
+            {
+                let ah_input = app.handle().clone();
+                let watch_pair = watcher_for_thread.clone();
+                std::thread::spawn(move || {
+                    let (lock, cvar) = &*watch_pair;
+                    loop {
+                        let mut actions_to_emit: Vec<String> = Vec::new();
+                        let mut ptt_event: Option<bool> = None;
+                        {
+                            let mut st = lock.lock().unwrap();
+                            while st.mouse_binds.is_empty() && st.ptt.is_none() {
+                                st = cvar.wait(st).unwrap();
+                            }
+                            let ctrl_down = win_native::is_vk_down(0x11);
+                            let alt_down = win_native::is_vk_down(0x12);
+                            let shift_down = win_native::is_vk_down(0x10);
+                            for b in &mut st.mouse_binds {
+                                let key_down = win_native::is_vk_down(b.vk);
+                                let mods_ok = (b.ctrl == ctrl_down) && (b.alt == alt_down) && (b.shift == shift_down);
+                                let active = key_down && mods_ok;
+                                if active && !b.was_down {
+                                    actions_to_emit.push(b.action.clone());
+                                }
+                                b.was_down = active;
+                            }
+                            if let Some(ref mut ptt) = st.ptt {
+                                let down = win_native::is_vk_down(ptt.vk);
+                                if down != ptt.was_down {
+                                    ptt.was_down = down;
+                                    ptt_event = Some(down);
+                                }
+                            }
+                        }
+                        for act in actions_to_emit {
+                            let _ = ah_input.emit("global-action", act);
+                        }
+                        if let Some(pressed) = ptt_event {
+                            let _ = ah_input.emit("global-ptt", pressed);
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(16));
+                    }
+                });
+            }
             if let Some(std_l) = instance_listener {
                 let ah_inst = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
@@ -782,6 +1065,9 @@ pub fn run() {
             save_secure_session,
             load_secure_session,
             clear_secure_session,
+            save_pc_backup,
+            load_pc_backup,
+            clear_pc_backup,
             take_pending_invite,
             win_minimize,
             win_toggle_maximize,
@@ -789,6 +1075,7 @@ pub fn run() {
             set_close_to_tray,
             get_resource_usage,
             set_global_shortcuts,
+            set_global_ptt,
             get_app_version,
             install_update
         ])

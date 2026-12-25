@@ -271,7 +271,112 @@ class CakmaPlaybackProcessor extends AudioWorkletProcessor {
   }
 }
 
+class CakmaScreenCaptureProcessor extends AudioWorkletProcessor {
+  constructor() {
+    super();
+    this.enabled = false;
+    this.sr = sampleRate || 48000;
+    this.stride = this.sr >= 40000 ? 2 : 1;
+    this.targetRate = Math.round(this.sr / this.stride);
+    this.frameSamples = this.stride === 2 ? 960 : 1920; // 40ms frames @ 24kHz
+    this.outBuf = new Int16Array(this.frameSamples);
+    this.outPos = 0;
+    this.prev1 = 0;
+    this.prev2 = 0;
+    this.inSkip = 0;
+    this.hangFrames = 0;
+    this.wasSending = false;
+    this.framePeak = 0;
+
+    this.port.onmessage = (e) => {
+      if (e.data && typeof e.data.enabled === 'boolean') {
+        this.enabled = e.data.enabled;
+        if (!this.enabled) {
+          this.outPos = 0;
+          this.hangFrames = 0;
+          this.wasSending = false;
+        }
+      }
+    };
+  }
+
+  process(inputs) {
+    if (!this.enabled) return true;
+    const inp = inputs[0];
+    if (!inp || !inp[0]) return true;
+    const ch0 = inp[0];
+    const ch1 = inp[1] || null;
+    const len = ch0.length;
+
+    for (let i = 0; i < len; i++) {
+      // Mix stereo desktop audio down to mono cleanly so neither L nor R channel is lost!
+      const cur = ch1 ? 0.5 * (ch0[i] + ch1[i]) : ch0[i];
+      const a = cur < 0 ? -cur : cur;
+      if (a > this.framePeak) this.framePeak = a;
+
+      if (this.stride === 2) {
+        if ((this.inSkip & 1) === 1) {
+          let s = 0.25 * this.prev2 + 0.5 * this.prev1 + 0.25 * cur;
+          if (s > 0.96 || s < -0.96) s = Math.tanh(s);
+          this.outBuf[this.outPos++] = (s * 32767) | 0;
+        }
+        this.prev2 = this.prev1;
+        this.prev1 = cur;
+        this.inSkip ^= 1;
+      } else {
+        let s = cur;
+        if (s > 0.96 || s < -0.96) s = Math.tanh(s);
+        this.outBuf[this.outPos++] = (s * 32767) | 0;
+      }
+
+      if (this.outPos >= this.frameSamples) {
+        this._flushFrame();
+      }
+    }
+    return true;
+  }
+
+  _flushFrame() {
+    const peak = this.framePeak;
+    this.framePeak = 0;
+    this.outPos = 0;
+
+    if (peak >= 0.00015) {
+      this.hangFrames = 12; // ~480ms tail for quiet passages in games/movies
+    } else if (this.hangFrames > 0) {
+      this.hangFrames--;
+    } else {
+      this.wasSending = false;
+      return;
+    }
+
+    const isStart = !this.wasSending;
+    const isEnd = this.hangFrames === 0;
+    this.wasSending = !isEnd;
+
+    const ab = new ArrayBuffer(8 + this.frameSamples * 2);
+    const dv = new DataView(ab);
+    dv.setUint8(0, 0x43); dv.setUint8(1, 0x44); dv.setUint8(2, 0x53); dv.setUint8(3, 0x31); // "CDS1"
+    dv.setUint32(4, this.targetRate, true);
+    const dst = new Int16Array(ab, 8, this.frameSamples);
+    dst.set(this.outBuf);
+
+    const fade = 32;
+    if (isStart) {
+      for (let i = 0; i < fade; i++) dst[i] = (dst[i] * (i / fade)) | 0;
+    }
+    if (isEnd) {
+      for (let i = 0; i < fade; i++) {
+        const idx = this.frameSamples - 1 - i;
+        dst[idx] = (dst[idx] * (i / fade)) | 0;
+      }
+    }
+    this.port.postMessage(ab, [ab]);
+  }
+}
+
 registerProcessor('cakma-capture', CakmaCaptureProcessor);
+registerProcessor('cakma-screen-capture', CakmaScreenCaptureProcessor);
 registerProcessor('cakma-playback', CakmaPlaybackProcessor);
 `;
 
@@ -310,6 +415,12 @@ export class AudioEngine {
     this.meterActive = false;
 
     this.peerOutputs = new Map();
+    this.streamOutputs = new Map();
+    this.screenAudioSource = null;
+    this.screenCaptureWorklet = null;
+    this.screenAudioTrack = null;
+    this.screenRelaySendFn = null;
+    this.screenRelayEnabled = false;
     this.relaySendFn = null;
     this.relayEnabled = false;
     this._idleSuspendTimer = null;
@@ -320,10 +431,15 @@ export class AudioEngine {
 
     this._onKeyDown = this._handleKeyDown.bind(this);
     this._onKeyUp = this._handleKeyUp.bind(this);
+    this._onMouseDown = this._handleMouseDown.bind(this);
+    this._onMouseUp = this._handleMouseUp.bind(this);
     this._onGesture = this._handleUserGesture.bind(this);
-    this._onBlur = () => { if (this.pttPressed) this.pttPressed = false; };
+    this._onBlur = () => { if (this.pttPressed && !this.externalPttActive) this.pttPressed = false; };
+    this.externalPttActive = false;
     window.addEventListener('keydown', this._onKeyDown);
     window.addEventListener('keyup', this._onKeyUp);
+    window.addEventListener('mousedown', this._onMouseDown);
+    window.addEventListener('mouseup', this._onMouseUp);
     window.addEventListener('pointerdown', this._onGesture, { passive: true });
     window.addEventListener('keydown', this._onGesture, { passive: true });
     window.addEventListener('blur', this._onBlur);
@@ -341,7 +457,7 @@ export class AudioEngine {
     const run = () => {
       this._idleSuspendTimer = null;
       if (!this.ctx || this.ctx.state !== 'running') return;
-      if (this.rawMicStream || this.isTestingMic || this.relayEnabled || this.peerOutputs.size > 0) return;
+      if (this.rawMicStream || this.isTestingMic || this.relayEnabled || this.screenRelayEnabled || this.peerOutputs.size > 0 || this.streamOutputs.size > 0) return;
       this.ctx.suspend().catch(() => {});
     };
     if (delayMs > 0) this._idleSuspendTimer = setTimeout(run, delayMs);
@@ -349,7 +465,7 @@ export class AudioEngine {
   }
 
   _handleUserGesture() {
-    if (this.rawMicStream || this.peerOutputs.size > 0 || this.relayEnabled) {
+    if (this.rawMicStream || this.peerOutputs.size > 0 || this.streamOutputs.size > 0 || this.relayEnabled || this.screenRelayEnabled) {
       if (this.ctx && this.ctx.state === 'suspended') {
         this.ctx.resume().catch(() => {});
       }
@@ -448,6 +564,11 @@ export class AudioEngine {
     await this._applyContextSinkId();
     const sinkId = this.settings.outputDeviceId !== 'default' ? this.settings.outputDeviceId : '';
     for (const entry of this.peerOutputs.values()) {
+      if (entry.audioEl && typeof entry.audioEl.setSinkId === 'function') {
+        entry.audioEl.setSinkId(sinkId).catch(() => {});
+      }
+    }
+    for (const entry of this.streamOutputs.values()) {
       if (entry.audioEl && typeof entry.audioEl.setSinkId === 'function') {
         entry.audioEl.setSinkId(sinkId).catch(() => {});
       }
@@ -783,6 +904,7 @@ export class AudioEngine {
 
   _refreshAllPeerVolumes() {
     for (const e of this.peerOutputs.values()) this._applyPeerVolume(e);
+    for (const e of this.streamOutputs.values()) this._applyStreamVolume(e);
   }
 
   setPeerVolume(peerId, volumePercent) {
@@ -793,9 +915,192 @@ export class AudioEngine {
     }
   }
 
+  // ===================== SCREEN SHARE AUDIO (WEBRTC P2P + CDS1 RELAY) =====================
+  async startScreenAudioRelay(screenStream, sendFn) {
+    const aTrack = screenStream?.getAudioTracks?.()?.[0] || null;
+    if (!aTrack || aTrack.readyState === 'ended') {
+      this.stopScreenAudioRelay();
+      return false;
+    }
+    this.screenRelaySendFn = sendFn;
+    this.screenRelayEnabled = true;
+
+    if (this.screenAudioTrack === aTrack && this.screenCaptureWorklet) {
+      this.screenCaptureWorklet.port.postMessage({ enabled: true });
+      return true;
+    }
+
+    this.stopScreenAudioRelay();
+    this.screenRelaySendFn = sendFn;
+    this.screenRelayEnabled = true;
+
+    const ctx = this.ensureContext();
+    await this._ensureWorklets();
+    if (!this.workletLoaded) return false;
+
+    try {
+      const audioOnlyStream = new MediaStream([aTrack]);
+      this.screenAudioSource = ctx.createMediaStreamSource(audioOnlyStream);
+      this.screenCaptureWorklet = new AudioWorkletNode(ctx, 'cakma-screen-capture', {
+        numberOfInputs: 1,
+        numberOfOutputs: 0,
+      });
+      this.screenCaptureWorklet.port.onmessage = (e) => {
+        if (this.screenRelayEnabled && this.screenRelaySendFn) {
+          this.screenRelaySendFn(e.data);
+        }
+      };
+      this.screenAudioSource.connect(this.screenCaptureWorklet);
+      this.screenAudioTrack = aTrack;
+      this.screenCaptureWorklet.port.postMessage({ enabled: true });
+      return true;
+    } catch {
+      this.stopScreenAudioRelay();
+      return false;
+    }
+  }
+
+  stopScreenAudioRelay() {
+    this.screenRelayEnabled = false;
+    this.screenRelaySendFn = null;
+    if (this.screenCaptureWorklet) {
+      try {
+        this.screenCaptureWorklet.port.postMessage({ enabled: false });
+        this.screenCaptureWorklet.port.onmessage = null;
+        this.screenCaptureWorklet.disconnect();
+      } catch {}
+      this.screenCaptureWorklet = null;
+    }
+    if (this.screenAudioSource) {
+      try { this.screenAudioSource.disconnect(); } catch {}
+      this.screenAudioSource = null;
+    }
+    this.screenAudioTrack = null;
+  }
+
+  attachStreamAudio(peerId, stream, volumePercent = 100, muted = false, watching = false) {
+    this._detachDirectStreamAudio(peerId);
+    const audioEl = document.createElement('audio');
+    audioEl.autoplay = true;
+    audioEl.playsInline = true;
+    audioEl.srcObject = stream;
+    audioEl.style.display = 'none';
+    document.body.appendChild(audioEl);
+    const entry = {
+      stream,
+      audioEl,
+      boostSource: null,
+      boostGain: null,
+      volume: volumePercent,
+      muted: Boolean(muted),
+      watching: Boolean(watching),
+      directMuted: false,
+    };
+    this.streamOutputs.set(peerId, entry);
+    if (this.settings.outputDeviceId !== 'default' && typeof audioEl.setSinkId === 'function') {
+      audioEl.setSinkId(this.settings.outputDeviceId).catch(() => {});
+    }
+    this._applyStreamVolume(entry);
+    const p = audioEl.play();
+    if (p && p.catch) p.catch(() => { if (this.onAutoplayBlocked) this.onAutoplayBlocked(true); });
+  }
+
+  _detachDirectStreamAudio(peerId) {
+    const entry = this.streamOutputs.get(peerId);
+    if (!entry) return;
+    try {
+      if (entry.boostSource) entry.boostSource.disconnect();
+      if (entry.boostGain) entry.boostGain.disconnect();
+    } catch {}
+    if (entry.audioEl) {
+      entry.audioEl.pause();
+      entry.audioEl.srcObject = null;
+      entry.audioEl.remove();
+    }
+    this.streamOutputs.delete(peerId);
+  }
+
+  _applyStreamVolume(entry) {
+    if (!entry || !entry.audioEl) return;
+    const effectiveMuted = this.isDeafened || entry.directMuted || entry.muted || !entry.watching;
+    const combined = effectiveMuted
+      ? 0
+      : (Math.max(0, Math.min(200, entry.volume)) / 100) * (Math.max(0, Math.min(150, this.settings.outputVolume)) / 100);
+
+    if (combined > 1.01 && !entry.boostGain) {
+      try {
+        const ctx = this.ensureContext();
+        entry.boostSource = ctx.createMediaStreamSource(entry.stream);
+        entry.boostGain = ctx.createGain();
+        entry.boostSource.connect(entry.boostGain);
+        entry.boostGain.connect(ctx.destination);
+      } catch {}
+    }
+
+    if (entry.boostGain && this.ctx) {
+      if (this.ctx.state === 'suspended') this.ctx.resume().catch(() => {});
+      entry.audioEl.muted = true;
+      entry.audioEl.volume = 0;
+      entry.boostGain.gain.setTargetAtTime(combined, this.ctx.currentTime, 0.015);
+    } else {
+      entry.audioEl.muted = combined <= 0.001;
+      entry.audioEl.volume = Math.max(0, Math.min(1, combined));
+    }
+  }
+
+  setDirectStreamMuted(peerId, muted) {
+    const entry = this.streamOutputs.get(peerId);
+    if (!entry) return;
+    entry.directMuted = Boolean(muted);
+    this._applyStreamVolume(entry);
+  }
+
+  setStreamVolume(peerId, volumePercent, muted = false, watching = null) {
+    const entry = this.streamOutputs.get(peerId);
+    if (entry) {
+      entry.volume = Math.max(0, Math.min(200, Number(volumePercent) || 0));
+      entry.muted = Boolean(muted);
+      if (watching !== null) entry.watching = Boolean(watching);
+      this._applyStreamVolume(entry);
+    }
+    if (this.playbackWorklet) {
+      const effectiveVol = muted || watching === false ? 0 : Math.max(0, Math.min(200, Number(volumePercent) || 0)) / 100;
+      this.playbackWorklet.port.postMessage({ type: 'vol', peerId: `stream:${peerId}`, volume: effectiveVol });
+    }
+  }
+
+  playScreenAudioRelayFrame(peerId, sampleRate, int16Samples, volumePercent = 100, muted = false) {
+    if (!int16Samples || int16Samples.length === 0) return;
+    const ctx = this.ensureContext();
+    if (ctx.state === 'suspended') {
+      ctx.resume().catch(() => {});
+      if (this.onAutoplayBlocked) this.onAutoplayBlocked(true);
+      return;
+    }
+    if (!this.playbackWorklet) {
+      this._ensureWorklets();
+      return;
+    }
+    const vol = muted ? 0 : Math.max(0, Math.min(200, Number(volumePercent) || 0)) / 100;
+    this.playbackWorklet.port.postMessage(
+      { type: 'pcm', peerId: `stream:${peerId}`, samples: int16Samples, sampleRate, volume: vol },
+      [int16Samples.buffer]
+    );
+  }
+
+  detachStreamAudio(peerId) {
+    this._detachDirectStreamAudio(peerId);
+    if (this.playbackWorklet) {
+      this.playbackWorklet.port.postMessage({ type: 'remove', peerId: `stream:${peerId}` });
+    }
+  }
+
   unlockAllPeerAudio() {
     let blocked = false;
     for (const e of this.peerOutputs.values()) {
+      if (e.audioEl && e.audioEl.paused) e.audioEl.play().catch(() => { blocked = true; });
+    }
+    for (const e of this.streamOutputs.values()) {
       if (e.audioEl && e.audioEl.paused) e.audioEl.play().catch(() => { blocked = true; });
     }
     if (!blocked && this.onAutoplayBlocked) this.onAutoplayBlocked(false);
@@ -803,6 +1108,7 @@ export class AudioEngine {
 
   detachPeerAudio(peerId) {
     this._detachDirectPeerAudio(peerId);
+    this.detachStreamAudio(peerId);
     if (this.playbackWorklet) {
       this.playbackWorklet.port.postMessage({ type: 'remove', peerId });
     }
@@ -810,6 +1116,67 @@ export class AudioEngine {
 
   clearAllRelayAudio() {
     if (this.playbackWorklet) this.playbackWorklet.port.postMessage({ type: 'clear' });
+  }
+
+  _mouseButtonToCode(button) {
+    if (button === 0) return 'MouseLeft';
+    if (button === 1) return 'MouseMiddle';
+    if (button === 2) return 'MouseRight';
+    if (button === 3) return 'Mouse4';
+    if (button === 4) return 'Mouse5';
+    return null;
+  }
+
+  setExternalPttPressed(pressed) {
+    if (this.settings.inputMode !== 'ptt') return;
+    if (pressed) {
+      this.externalPttActive = true;
+      if (this.pttReleaseTimer) { clearTimeout(this.pttReleaseTimer); this.pttReleaseTimer = null; }
+      if (!this.pttPressed) { this.pttPressed = true; this.playSound('ptt-on'); }
+    } else {
+      this.externalPttActive = false;
+      if (this.pttPressed) {
+        const delay = Math.max(0, Number(this.settings.pttReleaseMs) || 0);
+        if (delay === 0) {
+          this.pttPressed = false;
+          this.playSound('ptt-off');
+        } else {
+          if (this.pttReleaseTimer) clearTimeout(this.pttReleaseTimer);
+          this.pttReleaseTimer = setTimeout(() => {
+            this.pttPressed = false;
+            this.pttReleaseTimer = null;
+            this.playSound('ptt-off');
+          }, delay);
+        }
+      }
+    }
+  }
+
+  _handleMouseDown(e) {
+    if (this.settings.inputMode !== 'ptt') return;
+    const code = this._mouseButtonToCode(e.button);
+    if (!code || code !== this.settings.pttKey) return;
+    if (code === 'Mouse4' || code === 'Mouse5' || code === 'MouseMiddle') e.preventDefault();
+    if (this.pttReleaseTimer) { clearTimeout(this.pttReleaseTimer); this.pttReleaseTimer = null; }
+    if (!this.pttPressed) { this.pttPressed = true; this.playSound('ptt-on'); }
+  }
+
+  _handleMouseUp(e) {
+    if (this.settings.inputMode !== 'ptt') return;
+    const code = this._mouseButtonToCode(e.button);
+    if (!code || code !== this.settings.pttKey || !this.pttPressed) return;
+    const delay = Math.max(0, Number(this.settings.pttReleaseMs) || 0);
+    if (delay === 0) {
+      this.pttPressed = false;
+      this.playSound('ptt-off');
+    } else {
+      if (this.pttReleaseTimer) clearTimeout(this.pttReleaseTimer);
+      this.pttReleaseTimer = setTimeout(() => {
+        this.pttPressed = false;
+        this.pttReleaseTimer = null;
+        this.playSound('ptt-off');
+      }, delay);
+    }
   }
 
   _handleKeyDown(e) {

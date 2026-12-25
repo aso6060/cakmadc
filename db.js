@@ -269,7 +269,7 @@ function createDatabase(options = {}) {
       ORDER BY m.joined_at ASC
     `),
     getServerMembers: db.prepare(`
-      SELECT u.id, u.name, u.avatar, m.role_id, r.name AS role_name, r.permissions, m.joined_at
+      SELECT u.id, u.name, u.avatar, u.last_seen_at, m.role_id, r.name AS role_name, r.permissions, m.joined_at
       FROM memberships m
       JOIN users u ON u.id = m.user_id
       JOIN roles r ON r.id = m.role_id
@@ -673,7 +673,7 @@ function createDatabase(options = {}) {
     return inv;
   }
 
-  function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {} }) {
+  function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {}, lastServerId = null, lastChannelId = null }) {
     if (!userId || !sessionToken || !/^u_[a-f0-9]{8,32}$/.test(userId) || String(sessionToken).length < 16) {
       return { ok: false, error: 'Geçersiz yedek verisi.' };
     }
@@ -703,7 +703,7 @@ function createDatabase(options = {}) {
       }
 
       let restoredServers = 0;
-      for (const srv of (Array.isArray(servers) ? servers : []).slice(0, 15)) {
+      for (const srv of (Array.isArray(servers) ? servers : []).slice(0, 25)) {
         const sid = String(srv?.id || '').replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48);
         if (!sid) continue;
         const exSrv = stmts.getServer.get(sid);
@@ -746,6 +746,25 @@ function createDatabase(options = {}) {
           stmts.insertMembership.run(sid, userId, exSrv.owner_id === userId ? `${sid}:owner` : `${sid}:member`, now);
         }
 
+        // Restore known server members (so offline member list persists even after cloud disk reset)
+        const savedMembers = Array.isArray(srv.members) ? srv.members.slice(0, 100) : [];
+        const activeSrv = stmts.getServer.get(sid);
+        if (activeSrv && savedMembers.length > 0) {
+          for (const rm of savedMembers) {
+            const mid = String(rm?.id || '').trim();
+            if (!/^u_[a-f0-9]{8,32}$/.test(mid)) continue;
+            if (!stmts.getUser.get(mid)) {
+              const mName = String(rm.name || 'Üye').slice(0, 24);
+              const mAv = typeof rm.avatar === 'string' && rm.avatar.startsWith('data:image/') && rm.avatar.length <= 140 * 1024 ? rm.avatar : '';
+              stmts.insertUser.run(mid, mName, mAv, now, now);
+            }
+            if (!stmts.getMembership.get(sid, mid)) {
+              const roleId = activeSrv.owner_id === mid ? `${sid}:owner` : `${sid}:member`;
+              stmts.insertMembership.run(sid, mid, roleId, now);
+            }
+          }
+        }
+
         for (const [key, list] of Object.entries(messagesByChannel || {})) {
           if (!key.startsWith(`${sid}:`) || !Array.isArray(list)) continue;
           const chId = key.slice(sid.length + 1).replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32);
@@ -763,6 +782,13 @@ function createDatabase(options = {}) {
           }
         }
       }
+
+      const cleanLastSrv = typeof lastServerId === 'string' ? lastServerId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 48) : '';
+      const cleanLastCh = typeof lastChannelId === 'string' ? lastChannelId.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 32) : '';
+      if (cleanLastSrv && stmts.getMembership.get(cleanLastSrv, userId)) {
+        stmts.updateUserLastLoc.run(cleanLastSrv, cleanLastCh || DEFAULT_TEXT_CHANNEL, now, userId);
+      }
+
       db.exec('COMMIT');
       return { ok: true, restoredServers, servers: getUserServers(userId) };
     } catch {

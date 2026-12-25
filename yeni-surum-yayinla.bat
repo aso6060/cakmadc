@@ -40,8 +40,8 @@ echo.
 echo ============================================
 echo   TAMAMLANDI!
 echo   - Render sunucusu otomatik guncelleniyor.
-echo   - GitHub Actions 3-5 dk icinde CakmaDC.exe'yi
-echo     derleyip Release olarak yayinlayacak.
+echo   - GitHub Actions 3-5 dk icinde CakmaDC-Setup.exe ve
+echo     CakmaDC.exe dosyalarini derleyip Release olarak yayinlayacak.
 echo   - Ardindan tum PC'lerde otomatik guncelleme
 echo     bildirimi cikacak!
 echo ============================================

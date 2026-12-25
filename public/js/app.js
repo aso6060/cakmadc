@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=13';
-import { WebRTCMesh } from './webrtc.js?v=13';
-import { MusicPlayer } from './music-player.js?v=13';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=17';
+import { WebRTCMesh } from './webrtc.js?v=17';
+import { MusicPlayer } from './music-player.js?v=17';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -19,6 +19,7 @@ const ICONS = {
 const STORAGE_PROFILE = 'sesegel_profile_v1';
 const STORAGE_SETTINGS = 'sesegel_audio_v1';
 const STORAGE_PEER_VOLS = 'sesegel_peer_vols_v1';
+const STORAGE_STREAM_VOLS = 'cakmadc_stream_vols_v1';
 const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
 const STORAGE_PC_BACKUP = 'cakmadc_pc_backup_v1';
 
@@ -249,6 +250,7 @@ const savedSettings = {
   keybinds: { ...DEFAULT_AUDIO_SETTINGS.keybinds, ...(rawSettings.keybinds || {}) },
 };
 const savedPeerVolumes = loadJson(STORAGE_PEER_VOLS, {});
+const savedStreamVolumes = loadJson(STORAGE_STREAM_VOLS, {});
 
 const audioEngine = new AudioEngine(savedSettings);
 let musicPlayer = null;
@@ -268,8 +270,11 @@ let relayCapCtx = null;
 let streamCanvasCtx = null;
 let nickSyncTimer = null;
 let peerVolSaveTimer = null;
+let streamVolSaveTimer = null;
 let backupSaveTimer = null;
 let restoreAttemptedForToken = null;
+let reconciledServersForToken = null;
+let cachedPcBackup = null;
 let relayDecodeBusy = false;
 let resourcePollTimer = null;
 
@@ -300,6 +305,10 @@ const state = {
   channels: [],
   maxPeersPerChannel: 12,
   activeChannelId: null,
+  voiceServerId: null,
+  voiceServerName: '',
+  voiceChannelName: '',
+  voicePeers: new Map(), // active voice peers (independent of viewed server!)
   iceServers: [{ urls: 'stun:stun.cloudflare.com:3478' }],
   selfId: null,
   muted: false,
@@ -317,7 +326,8 @@ const state = {
   musicBots: [],
   musicState: null,
   musicQueueOpen: false,
-  members: new Map(),
+  members: new Map(), // online members in viewed server
+  registeredMembers: new Map(), // all members (online + offline) in viewed server
   relayVideoStreams: new Map(),
   watchingPeerId: null,
   pendingWatchPeerId: null,
@@ -336,6 +346,7 @@ const state = {
   ctxTargetPeer: null,
   ctxHighlightEl: null,
   groupCtxTarget: null,
+  streamCtxTargetPeer: null,
   inviteModalServerId: null,
   newGroupIconData: '',
   recordingPttKey: false,
@@ -351,6 +362,10 @@ const els = {
   ctxWatchBtn: $('ctx-watch-btn'), ctxKickBtn: $('ctx-kick-btn'),
   gCtxMenu: $('group-ctx-menu'), gCtxCopy: $('gctx-copy-btn'), gCtxIcon: $('gctx-icon-btn'),
   gCtxRemove: $('gctx-remove-btn'), gCtxIconIn: $('gctx-icon-input'),
+  sCtxMenu: $('stream-ctx-menu'), sCtxTitle: $('sctx-title'), sCtxVolVal: $('sctx-vol-val'),
+  sCtxVolSlider: $('sctx-vol-slider'), sCtxMuteBtn: $('sctx-mute-btn'),
+  sCtxResetBtn: $('sctx-reset-btn'), sCtxBoostBtn: $('sctx-boost-btn'),
+  sCtxFsBtn: $('sctx-fullscreen-btn'), sCtxLeaveBtn: $('sctx-leave-btn'),
   tb: $('desktop-titlebar'), tbMin: $('tb-min'), tbMax: $('tb-max'), tbClose: $('tb-close'),
   reconnectingView: $('reconnecting-view'), reconnectTitle: $('reconnect-title'), reconnectSub: $('reconnect-sub'),
   lobbyView: $('lobby-view'), lobbyAvPrev: $('lobby-avatar-preview'), lobbyAvIn: $('lobby-avatar-input'),
@@ -376,6 +391,7 @@ const els = {
   activeVoicePill: $('active-voice-pill'), copyInviteBtn: $('copy-invite-btn'),
   pingPill: $('ping-pill'), pingTxt: $('ping-text'),
   streamStage: $('stream-stage'), streamTitle: $('stream-title'), streamModeBadge: $('stream-mode-badge'),
+  streamAudioPill: $('stream-audio-pill'),
   streamChatToggleBtn: $('stream-chat-toggle-btn'), streamFsBtn: $('stream-fullscreen-btn'), streamHideBtn: $('stream-hide-btn'),
   streamVideoWrap: $('stream-video-wrap'), streamVideo: $('stream-video'), streamCanvas: $('stream-canvas'), streamLoading: $('stream-loading'),
   autoplayBtn: $('autoplay-unlock-btn'), pttBanner: $('ptt-hint-banner'), pttKey: $('ptt-hint-key'),
@@ -516,6 +532,10 @@ function syncProfileUI(broadcast = true) {
   if (state.connectedServer) {
     const me = state.members.get(state.selfId);
     if (me) { me.name = n; me.avatar = profile.avatar || ''; }
+    const regMe = state.registeredMembers.get(state.selfId);
+    if (regMe) { regMe.name = n; regMe.avatar = profile.avatar || ''; }
+    const vpMe = state.voicePeers.get(state.selfId);
+    if (vpMe) { vpMe.name = n; vpMe.avatar = profile.avatar || ''; }
     if (broadcast) sendSelfState();
     renderMembers();
   } else if (broadcast && ws && ws.readyState === WebSocket.OPEN) {
@@ -551,17 +571,31 @@ function updateControlsUI() {
   els.btnScreen.innerHTML = `${ICONS.screen} <span>${state.screenOn ? 'Yayını Durdur' : 'Ekran Paylaş'}</span>`;
   els.btnScreen.classList.toggle('active-on', state.screenOn);
 
-  const inVoice = Boolean(state.activeChannelId);
+  const inVoice = Boolean(state.activeChannelId && state.voiceServerId);
   els.voiceBar.classList.toggle('hidden', !inVoice);
   els.activeVoicePill.classList.toggle('hidden', !inVoice);
 
   if (inVoice) {
-    const ch = state.channels.find((c) => c.id === state.activeChannelId);
-    const name = ch ? ch.name : state.activeChannelId;
-    els.voiceChSub.textContent = name;
-    els.activeVoicePill.textContent = `🔊 ${name}`;
-    els.sbSub.textContent = name;
+    const sameServer = state.voiceServerId === state.groupId;
+    const ch = sameServer ? state.channels.find((c) => c.id === state.activeChannelId) : null;
+    const chName = (ch ? ch.name : state.voiceChannelName) || state.activeChannelId;
+    const srvObj = state.servers.find((s) => s.id === state.voiceServerId);
+    const srvName = (srvObj ? srvObj.name : state.voiceServerName) || '';
+    if (sameServer || !srvName) {
+      els.voiceChSub.textContent = chName;
+      els.voiceChSub.classList.remove('clickable');
+      els.voiceChSub.title = chName;
+      els.activeVoicePill.textContent = `🔊 ${chName}`;
+    } else {
+      els.voiceChSub.textContent = `${chName} • ${srvName}`;
+      els.voiceChSub.classList.add('clickable');
+      els.voiceChSub.title = `"${srvName}" sunucusuna dönmek için tıkla`;
+      els.activeVoicePill.textContent = `🔊 ${srvName} / ${chName}`;
+    }
+    els.sbSub.textContent = chName;
   } else {
+    els.voiceChSub.classList.remove('clickable');
+    els.voiceChSub.title = '';
     els.sbSub.textContent = 'Çevrimiçi';
   }
 
@@ -572,8 +606,8 @@ function updateControlsUI() {
 
 function updatePingUI() {
   const rtts = [];
-  if (state.activeChannelId) {
-    for (const m of state.members.values()) {
+  if (state.activeChannelId && state.voiceServerId) {
+    for (const m of state.voicePeers.values()) {
       if (m.id !== state.selfId && m.channelId === state.activeChannelId && m.stats?.rttMs != null && !m.usingRelay) {
         rtts.push(m.stats.rttMs);
       }
@@ -632,7 +666,8 @@ function renderGroupRail() {
 
 function switchToServer(serverId) {
   if (!serverId) return;
-  leaveVoiceChannel(false);
+  // IMPORTANT: Do NOT leave voice when switching to another server!
+  // Voice stays active until the user clicks another voice channel or explicitly disconnects.
   state.groupId = serverId;
   els.chatMsgs.innerHTML = '<div class="chat-empty">Sunucu yükleniyor...</div>';
   state.chatKey = null;
@@ -643,6 +678,7 @@ function switchToServer(serverId) {
   state.hasMoreHistory = false;
   state.loadingOlderHistory = false;
   renderGroupRail();
+  updateControlsUI();
   if (ws && ws.readyState === WebSocket.OPEN) {
     wsSend({ type: 'open-server', serverId });
   } else {
@@ -666,6 +702,10 @@ function replayCtxAnimation(menuEl) {
 
 function openUserContextMenu(e, member, highlightEl = null) {
   if (!member || member.id === state.selfId) return;
+  const isOffline = member.online === false;
+  const canKick = Boolean(state.isOwner && !member.isOwner && member.id !== state.selfId);
+  if (isOffline && !canKick) return;
+
   e.preventDefault();
   e.stopPropagation();
   closeAllContextMenus();
@@ -677,17 +717,22 @@ function openUserContextMenu(e, member, highlightEl = null) {
   }
 
   renderAvatar(els.ctxAv, member.name, member.avatar);
-  els.ctxName.textContent = member.name;
-  const curVol = savedPeerVolumes[(member.name || '').toLowerCase()] ?? 100;
-  els.ctxVolSlider.value = String(curVol);
-  els.ctxVolVal.textContent = `${curVol}%`;
-  els.ctxMuteBtn.textContent = curVol === 0 ? 'Sesi Aç' : 'Sustur';
-  const isLive = Boolean(member.screenOn || member.camOn);
+  els.ctxName.textContent = isOffline ? `${member.name} (Çevrimdışı)` : member.name;
+
+  const volWrap = els.ctxMenu.querySelector('.ctx-vol-wrap');
+  if (volWrap) volWrap.classList.toggle('hidden', isOffline);
+
+  if (!isOffline) {
+    const curVol = savedPeerVolumes[(member.name || '').toLowerCase()] ?? 100;
+    els.ctxVolSlider.value = String(curVol);
+    els.ctxVolVal.textContent = `${curVol}%`;
+    els.ctxMuteBtn.textContent = curVol === 0 ? 'Sesi Aç' : 'Sustur';
+  }
+  const isLive = !isOffline && Boolean(member.screenOn || member.camOn);
   els.ctxWatchBtn.classList.toggle('hidden', !isLive);
   if (isLive) {
     els.ctxWatchBtn.textContent = state.watchingPeerId === member.id ? 'İzlemeyi Bırak' : '🔴 Yayını İzle';
   }
-  const canKick = Boolean(state.isOwner && !member.isOwner && member.id !== state.selfId);
   els.ctxKickBtn.classList.toggle('hidden', !canKick);
 
   els.ctxMenu.classList.remove('hidden');
@@ -724,80 +769,331 @@ function openGroupContextMenu(e, srv, highlightEl = null) {
 function closeAllContextMenus() {
   state.ctxTargetPeer = null;
   state.groupCtxTarget = null;
+  state.streamCtxTargetPeer = null;
   els.ctxMenu.classList.add('hidden');
   els.gCtxMenu.classList.add('hidden');
+  els.sCtxMenu.classList.add('hidden');
+  if (els.sCtxMenu.parentElement !== document.body) {
+    document.body.appendChild(els.sCtxMenu);
+  }
   clearCtxHighlight();
 }
 
+function getStreamAudioPref(peer) {
+  const key = (peer?.name || peer?.id || 'default').toLowerCase();
+  const entry = savedStreamVolumes[key];
+  if (entry && typeof entry === 'object') {
+    const vol = Number.isFinite(Number(entry.volume)) ? Math.max(0, Math.min(200, Math.round(Number(entry.volume)))) : 100;
+    return { volume: vol, muted: Boolean(entry.muted) };
+  }
+  return { volume: 100, muted: false };
+}
+
+function syncStreamAudioPill() {
+  const peerId = state.watchingPeerId;
+  if (!peerId || peerId === state.selfId) {
+    els.streamAudioPill.classList.add('hidden');
+    return;
+  }
+  const peer = state.voicePeers.get(peerId) || state.members.get(peerId);
+  if (!peer) {
+    els.streamAudioPill.classList.add('hidden');
+    return;
+  }
+  const pref = getStreamAudioPref(peer);
+  const isMuted = pref.muted || pref.volume === 0;
+  els.streamAudioPill.classList.remove('hidden');
+  els.streamAudioPill.classList.toggle('muted', isMuted);
+  els.streamAudioPill.textContent = isMuted ? '🔇 Yayın Susturuldu' : `🔊 %${pref.volume}`;
+}
+
+function applyStreamAudioPref(peer, nextVolume, nextMuted) {
+  if (!peer) return;
+  const key = (peer.name || peer.id || 'default').toLowerCase();
+  const prev = getStreamAudioPref(peer);
+  const clamped = Math.max(0, Math.min(200, Math.round(nextVolume ?? prev.volume)));
+  const muted = typeof nextMuted === 'boolean' ? nextMuted : clamped === 0;
+  const storedVol = clamped > 0 ? clamped : (prev.volume > 0 ? prev.volume : 100);
+  savedStreamVolumes[key] = { volume: muted ? storedVol : clamped, muted };
+  clearTimeout(streamVolSaveTimer);
+  streamVolSaveTimer = setTimeout(() => saveJson(STORAGE_STREAM_VOLS, savedStreamVolumes), 180);
+
+  const displayVol = muted ? 0 : clamped;
+  els.sCtxVolSlider.value = String(displayVol);
+  els.sCtxVolVal.textContent = `${displayVol}%`;
+  els.sCtxMuteBtn.textContent = muted ? 'Yayın Sesini Aç' : 'Yayını Sustur';
+  audioEngine.setStreamVolume(peer.id, displayVol, muted, state.watchingPeerId === peer.id);
+  syncStreamAudioPill();
+}
+
+function openStreamContextMenu(e) {
+  const peerId = state.watchingPeerId;
+  if (!peerId || peerId === state.selfId) return;
+  const peer = state.voicePeers.get(peerId) || state.members.get(peerId);
+  if (!peer) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeAllContextMenus();
+
+  state.streamCtxTargetPeer = peer;
+  const pref = getStreamAudioPref(peer);
+  const isMuted = pref.muted || pref.volume === 0;
+  const displayVol = isMuted ? 0 : pref.volume;
+
+  els.sCtxTitle.textContent = `${peer.name} — Yayın`;
+  els.sCtxVolSlider.value = String(displayVol);
+  els.sCtxVolVal.textContent = `${displayVol}%`;
+  els.sCtxMuteBtn.textContent = isMuted ? 'Yayın Sesini Aç' : 'Yayını Sustur';
+  els.sCtxFsBtn.textContent = document.fullscreenElement === els.streamStage ? 'Tam Ekrandan Çık' : 'Tam Ekran';
+
+  // Ensure menu renders on top even while #stream-stage is in fullscreen top-layer!
+  const host = document.fullscreenElement || document.body;
+  if (els.sCtxMenu.parentElement !== host) host.appendChild(els.sCtxMenu);
+
+  els.sCtxMenu.classList.remove('hidden');
+  replayCtxAnimation(els.sCtxMenu);
+  const x = Math.min(e.clientX, window.innerWidth - 250);
+  const y = Math.min(e.clientY, window.innerHeight - 230);
+  els.sCtxMenu.style.left = `${Math.max(8, x)}px`;
+  els.sCtxMenu.style.top = `${Math.max(8, y)}px`;
+}
+
+function emptyPcBackup() {
+  return {
+    userId: state.session?.userId || '',
+    profileName: profile.name || '',
+    profileAvatar: profile.avatar || '',
+    lastServerId: null,
+    lastTextChannelId: null,
+    servers: [],
+    removedServerIds: [],
+    messagesByChannel: {},
+    updatedAt: 0,
+  };
+}
+
+function normalizePcBackup(d) {
+  if (!d || typeof d !== 'object') return emptyPcBackup();
+  return {
+    userId: typeof d.userId === 'string' ? d.userId : '',
+    profileName: typeof d.profileName === 'string' ? d.profileName : '',
+    profileAvatar: typeof d.profileAvatar === 'string' ? d.profileAvatar : '',
+    lastServerId: typeof d.lastServerId === 'string' ? d.lastServerId : null,
+    lastTextChannelId: typeof d.lastTextChannelId === 'string' ? d.lastTextChannelId : null,
+    servers: Array.isArray(d.servers) ? d.servers : [],
+    removedServerIds: Array.isArray(d.removedServerIds) ? d.removedServerIds : [],
+    messagesByChannel: d.messagesByChannel && typeof d.messagesByChannel === 'object' ? d.messagesByChannel : {},
+    updatedAt: Number(d.updatedAt) || 0,
+  };
+}
+
 function loadPcBackup() {
+  if (cachedPcBackup) return cachedPcBackup;
   try {
     const raw = localStorage.getItem(STORAGE_PC_BACKUP);
-    const d = raw ? JSON.parse(raw) : null;
-    if (d && typeof d === 'object') {
-      return {
-        servers: Array.isArray(d.servers) ? d.servers : [],
-        messagesByChannel: d.messagesByChannel && typeof d.messagesByChannel === 'object' ? d.messagesByChannel : {},
-      };
+    const parsed = raw ? normalizePcBackup(JSON.parse(raw)) : emptyPcBackup();
+    cachedPcBackup = parsed;
+    return parsed;
+  } catch {
+    cachedPcBackup = emptyPcBackup();
+    return cachedPcBackup;
+  }
+}
+
+async function initPcBackupFromDisk() {
+  let localBk = null;
+  try {
+    const raw = localStorage.getItem(STORAGE_PC_BACKUP);
+    if (raw) localBk = normalizePcBackup(JSON.parse(raw));
+  } catch {}
+
+  let diskBk = null;
+  if (isTauri && tauriInvoke) {
+    try {
+      const rawDisk = await tauriInvoke('load_pc_backup');
+      if (rawDisk) diskBk = normalizePcBackup(JSON.parse(rawDisk));
+    } catch {}
+  }
+
+  // Merge both sources preferring the newer one while keeping any servers from either!
+  if (diskBk && localBk) {
+    const primary = (diskBk.updatedAt || 0) >= (localBk.updatedAt || 0) ? diskBk : localBk;
+    const secondary = primary === diskBk ? localBk : diskBk;
+    const removedSet = new Set([...(primary.removedServerIds || []), ...(secondary.removedServerIds || [])]);
+    const srvMap = new Map();
+    for (const s of secondary.servers || []) {
+      if (s?.id && !removedSet.has(s.id)) srvMap.set(s.id, s);
+    }
+    for (const s of primary.servers || []) {
+      if (s?.id && !removedSet.has(s.id)) srvMap.set(s.id, { ...(srvMap.get(s.id) || {}), ...s });
+    }
+    cachedPcBackup = {
+      ...secondary,
+      ...primary,
+      servers: Array.from(srvMap.values()),
+      removedServerIds: Array.from(removedSet).slice(-100),
+      messagesByChannel: { ...(secondary.messagesByChannel || {}), ...(primary.messagesByChannel || {}) },
+    };
+  } else {
+    cachedPcBackup = diskBk || localBk || emptyPcBackup();
+  }
+
+  // Restore profile name/avatar if localStorage was wiped on update/reinstall
+  if (cachedPcBackup.profileName && !profile.name) {
+    profile.name = cachedPcBackup.profileName;
+    if (cachedPcBackup.profileAvatar && !profile.avatar) profile.avatar = cachedPcBackup.profileAvatar;
+    saveJson(STORAGE_PROFILE, profile);
+  }
+  return cachedPcBackup;
+}
+
+function markServerExplicitlyRemoved(serverId) {
+  if (!serverId) return;
+  const bk = loadPcBackup();
+  const removed = new Set(bk.removedServerIds || []);
+  removed.add(serverId);
+  bk.removedServerIds = Array.from(removed).slice(-100);
+  bk.servers = (bk.servers || []).filter((s) => s.id !== serverId);
+  if (bk.lastServerId === serverId) {
+    bk.lastServerId = bk.servers[0]?.id || null;
+    bk.lastTextChannelId = null;
+  }
+  bk.updatedAt = Date.now();
+  cachedPcBackup = bk;
+  persistPcBackupObject(bk);
+}
+
+function persistPcBackupObject(bk) {
+  try {
+    const raw = JSON.stringify(bk);
+    localStorage.setItem(STORAGE_PC_BACKUP, raw);
+    if (isTauri && tauriInvoke) {
+      tauriInvoke('save_pc_backup', { payload: raw }).catch(() => {});
     }
   } catch {}
-  return { servers: [], messagesByChannel: {} };
 }
 
-function schedulePcBackupSave() {
+function savePcBackupNow() {
+  if (!state.session) return;
+  try {
+    const prev = loadPcBackup();
+    const removedSet = new Set(prev.removedServerIds || []);
+    // Any server currently present on the backend is definitely NOT removed
+    for (const s of state.servers || []) {
+      if (s?.id) removedSet.delete(s.id);
+    }
+
+    const prevMap = new Map((prev.servers || []).map((s) => [s.id, s]));
+    const nextMap = new Map();
+
+    // Keep previously known servers that were NOT explicitly removed (protects against partial cloud resets!)
+    for (const old of prev.servers || []) {
+      if (old?.id && !removedSet.has(old.id)) {
+        nextMap.set(old.id, old);
+      }
+    }
+
+    // Merge authoritative servers from backend
+    for (const s of state.servers || []) {
+      if (!s?.id) continue;
+      const old = prevMap.get(s.id) || {};
+      const isCurrent = s.id === state.groupId;
+      const currentMembers = isCurrent && state.registeredMembers.size > 0
+        ? Array.from(state.registeredMembers.values()).slice(0, 100).map((m) => ({
+            id: m.id,
+            name: m.name,
+            avatar: m.avatar || '',
+            isOwner: Boolean(m.isOwner),
+          }))
+        : (old.members || []);
+      nextMap.set(s.id, {
+        id: s.id,
+        name: s.name,
+        icon: s.icon || old.icon || '',
+        isOwner: Boolean(s.isOwner),
+        ownerId: s.ownerId || old.ownerId || '',
+        textChannels: isCurrent && state.textChannels.length ? state.textChannels : (old.textChannels || []),
+        voiceChannels: isCurrent && state.channels.length ? state.channels : (old.voiceChannels || []),
+        members: currentMembers,
+      });
+    }
+
+    const msgsByCh = { ...(prev.messagesByChannel || {}) };
+    if (state.groupId && state.activeTextChannelId) {
+      const key = `${state.groupId}:${state.activeTextChannelId}`;
+      msgsByCh[key] = (state.chatMessages || [])
+        .filter((m) => m && m.id && m.text)
+        .slice(-80)
+        .map((m) => ({ id: m.id, from: m.from || '', name: m.name || 'Üye', text: m.text, ts: m.ts || Date.now() }));
+    }
+
+    const nextBk = {
+      userId: state.session.userId,
+      profileName: profile.name || prev.profileName || '',
+      profileAvatar: profile.avatar || prev.profileAvatar || '',
+      lastServerId: state.groupId || prev.lastServerId || null,
+      lastTextChannelId: state.activeTextChannelId || prev.lastTextChannelId || null,
+      servers: Array.from(nextMap.values()),
+      removedServerIds: Array.from(removedSet).slice(-100),
+      messagesByChannel: msgsByCh,
+      updatedAt: Date.now(),
+    };
+    cachedPcBackup = nextBk;
+    persistPcBackupObject(nextBk);
+  } catch {}
+}
+
+function schedulePcBackupSave(immediate = false) {
   if (!state.session) return;
   clearTimeout(backupSaveTimer);
-  backupSaveTimer = setTimeout(() => {
-    try {
-      const prev = loadPcBackup();
-      const srvMap = new Map(prev.servers.map((s) => [s.id, s]));
-      const nextServers = [];
-      for (const s of state.servers || []) {
-        const old = srvMap.get(s.id) || {};
-        const isCurrent = s.id === state.groupId;
-        nextServers.push({
-          id: s.id,
-          name: s.name,
-          icon: s.icon || old.icon || '',
-          isOwner: Boolean(s.isOwner),
-          ownerId: s.ownerId || old.ownerId || '',
-          textChannels: isCurrent && state.textChannels.length ? state.textChannels : (old.textChannels || []),
-          voiceChannels: isCurrent && state.channels.length ? state.channels : (old.voiceChannels || []),
-        });
-      }
-      const msgsByCh = { ...prev.messagesByChannel };
-      if (state.groupId && state.activeTextChannelId) {
-        const key = `${state.groupId}:${state.activeTextChannelId}`;
-        msgsByCh[key] = (state.chatMessages || [])
-          .filter((m) => m && m.id && m.text)
-          .slice(-80)
-          .map((m) => ({ id: m.id, from: m.from || '', name: m.name || 'Üye', text: m.text, ts: m.ts || Date.now() }));
-      }
-      localStorage.setItem(STORAGE_PC_BACKUP, JSON.stringify({ servers: nextServers, messagesByChannel: msgsByCh }));
-    } catch {}
-  }, 600);
+  if (immediate) {
+    savePcBackupNow();
+    return;
+  }
+  backupSaveTimer = setTimeout(savePcBackupNow, 400);
 }
 
-async function tryRestoreFromPcBackup() {
-  if (!state.session || restoreAttemptedForToken === state.session.sessionToken) return false;
+async function tryRestoreFromPcBackup(force = false) {
+  if (!state.session) return { ok: false, transient: false };
+  if (!force && restoreAttemptedForToken === state.session.sessionToken) return { ok: false, transient: false };
   const bk = loadPcBackup();
-  restoreAttemptedForToken = state.session.sessionToken;
+  const removedSet = new Set(bk.removedServerIds || []);
+  const serversToRestore = (bk.servers || []).filter((s) => s?.id && !removedSet.has(s.id));
   try {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 12000);
     const res = await fetch(`${SERVER_URL}/api/auth/restore-backup`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      signal: ctrl.signal,
       body: JSON.stringify({
         userId: state.session.userId,
         sessionToken: state.session.sessionToken,
-        name: profile.name || 'Kullanıcı',
-        avatar: profile.avatar || '',
-        servers: bk.servers,
-        messagesByChannel: bk.messagesByChannel,
+        name: profile.name || bk.profileName || 'Kullanıcı',
+        avatar: profile.avatar || bk.profileAvatar || '',
+        servers: serversToRestore,
+        messagesByChannel: bk.messagesByChannel || {},
+        lastServerId: bk.lastServerId || state.groupId || null,
+        lastChannelId: bk.lastTextChannelId || state.activeTextChannelId || null,
       }),
     });
+    clearTimeout(timer);
+    if (res.status >= 500 || res.status === 429) {
+      // Transient cloud wake-up / rate-limit error — NEVER wipe local session!
+      return { ok: false, transient: true };
+    }
     const data = await res.json().catch(() => null);
-    return Boolean(res.ok && data?.ok);
+    if (res.ok && data?.ok) {
+      restoreAttemptedForToken = state.session.sessionToken;
+      return { ok: true, transient: false, data };
+    }
+    if (res.status === 403 || res.status === 401) {
+      restoreAttemptedForToken = state.session.sessionToken;
+      return { ok: false, transient: false };
+    }
+    return { ok: false, transient: true };
   } catch {
-    return false;
+    return { ok: false, transient: true };
   }
 }
 
@@ -818,13 +1114,15 @@ function applyContextPeerVolume(v) {
 // ===================== DISCORD-STYLE WATCH-ON-CLICK LIVE STREAM ENGINE =====================
 function startWatchingStream(peerId) {
   if (!peerId) return;
-  const target = state.members.get(peerId);
+  const target = state.voicePeers.get(peerId) || state.members.get(peerId);
   if (!target || (!target.screenOn && !target.camOn)) return;
 
   // If viewer is not in the streamer's voice channel yet, join it automatically and watch!
-  if (target.channelId && state.activeChannelId !== target.channelId) {
+  const targetInViewedServer = state.members.has(peerId) && state.members.get(peerId).channelId;
+  const neededServerId = targetInViewedServer ? state.groupId : state.voiceServerId;
+  if (target.channelId && (state.activeChannelId !== target.channelId || state.voiceServerId !== neededServerId)) {
     state.pendingWatchPeerId = peerId;
-    joinVoiceChannel(target.channelId);
+    joinVoiceChannel(target.channelId, neededServerId || state.groupId);
     return;
   }
 
@@ -833,9 +1131,16 @@ function startWatchingStream(peerId) {
     return;
   }
 
+  const prevWatchId = state.watchingPeerId;
+  if (prevWatchId && prevWatchId !== state.selfId) {
+    audioEngine.setStreamVolume(prevWatchId, 0, true, false);
+  }
+
   state.watchingPeerId = peerId;
   if (els.streamCanvas.width) { els.streamCanvas.width = 0; els.streamCanvas.height = 0; }
   if (peerId !== state.selfId) {
+    const pref = getStreamAudioPref(target);
+    audioEngine.setStreamVolume(peerId, pref.muted ? 0 : pref.volume, pref.muted, true);
     wsSend({ type: 'watch-stream', targetPeerId: peerId });
   }
   audioEngine.playSound('click');
@@ -853,10 +1158,15 @@ function syncTheaterLayout(watching) {
 }
 
 function stopWatchingStream(notifyServer = true) {
-  const hadWatch = Boolean(state.watchingPeerId);
+  const prevWatchId = state.watchingPeerId;
+  const hadWatch = Boolean(prevWatchId);
   state.watchingPeerId = null;
   state.pendingWatchPeerId = null;
   state.streamShowChat = false;
+  closeAllContextMenus();
+  if (prevWatchId && prevWatchId !== state.selfId) {
+    audioEngine.setStreamVolume(prevWatchId, 0, true, false);
+  }
   if (notifyServer && hadWatch) {
     wsSend({ type: 'watch-stream', targetPeerId: null });
   }
@@ -864,6 +1174,7 @@ function stopWatchingStream(notifyServer = true) {
     document.exitFullscreen?.().catch(() => {});
   }
   els.streamStage.classList.add('hidden');
+  els.streamAudioPill.classList.add('hidden');
   els.streamVideo.srcObject = null;
   els.streamVideo.classList.add('hidden');
   els.streamCanvas.classList.add('hidden');
@@ -908,7 +1219,7 @@ function renderStreamStage() {
   }
 
   // Watching a friend's live stream
-  const peer = state.members.get(peerId);
+  const peer = state.voicePeers.get(peerId) || state.members.get(peerId);
   if (!peer || peer.channelId !== state.activeChannelId || (!peer.screenOn && !peer.camOn)) {
     stopWatchingStream(true);
     return;
@@ -917,6 +1228,7 @@ function renderStreamStage() {
   els.streamStage.classList.remove('hidden');
   const label = peer.screenOn ? 'Ekran Yayını' : 'Kamera';
   els.streamTitle.textContent = `${peer.name} — ${label}`;
+  syncStreamAudioPill();
 
   // ONLY switch to WebRTC <video> if real decoded frames are actually flowing (prevents blank 0:00 CGNAT video!)
   let liveRtcStream = null;
@@ -958,6 +1270,7 @@ function renderStreamStage() {
 }
 
 function stopVideoRelaySender() {
+  audioEngine.stopScreenAudioRelay();
   if (videoRelayTimer) {
     clearInterval(videoRelayTimer);
     videoRelayTimer = null;
@@ -984,6 +1297,17 @@ function syncVideoRelaySender() {
   if (!state.connectedServer || !state.activeChannelId || !activeStream || !kind || state.streamWatcherCount <= 0) {
     stopVideoRelaySender();
     return;
+  }
+
+  // Relay screen share system audio (CDS1) over WebSocket for CGNAT viewers whenever anyone is watching!
+  if (state.screenOn && state.localScreenStream && state.localScreenStream.getAudioTracks().length > 0) {
+    audioEngine.startScreenAudioRelay(state.localScreenStream, (buf) => {
+      if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 196608) {
+        ws.send(buf);
+      }
+    });
+  } else {
+    audioEngine.stopScreenAudioRelay();
   }
 
   if (!relayCapVideo) {
@@ -1152,7 +1476,7 @@ function renderChannels() {
   for (const ch of state.channels) {
     const inCh = [];
     for (const m of state.members.values()) if (m.channelId === ch.id) inCh.push(m);
-    const active = state.activeChannelId === ch.id;
+    const active = state.voiceServerId === state.groupId && state.activeChannelId === ch.id;
 
     const block = document.createElement('div');
     block.className = 'channel-block';
@@ -1187,7 +1511,9 @@ function renderChannels() {
     }
 
     row.addEventListener('click', () => {
-      if (state.activeChannelId !== ch.id) joinVoiceChannel(ch.id);
+      if (state.voiceServerId !== state.groupId || state.activeChannelId !== ch.id) {
+        joinVoiceChannel(ch.id, state.groupId);
+      }
     });
     block.appendChild(row);
 
@@ -1218,8 +1544,8 @@ function renderChannels() {
         br.append(bLeft, bBadges);
         br.addEventListener('click', (e) => {
           e.stopPropagation();
-          if (state.activeChannelId !== ch.id) {
-            joinVoiceChannel(ch.id);
+          if (state.voiceServerId !== state.groupId || state.activeChannelId !== ch.id) {
+            joinVoiceChannel(ch.id, state.groupId);
           } else if (state.musicState?.current) {
             state.musicQueueOpen = !state.musicQueueOpen;
             renderMusicPanel();
@@ -1284,25 +1610,55 @@ function renderChannels() {
 }
 
 function renderRightOnline() {
-  els.onlineTitle.textContent = `ÇEVRİMİÇİ — ${state.members.size}`;
-  const frag = document.createDocumentFragment();
+  // Combine registered server members (online + offline) with any live online members
+  const allMap = new Map();
+  for (const rm of state.registeredMembers.values()) {
+    allMap.set(rm.id, { ...rm, online: state.members.has(rm.id) || Boolean(rm.online) });
+  }
+  for (const lm of state.members.values()) {
+    const prev = allMap.get(lm.id) || {};
+    allMap.set(lm.id, { ...prev, ...lm, online: true });
+  }
 
-  const list = Array.from(state.members.values()).sort((a, b) => {
+  const onlineList = [];
+  const offlineList = [];
+  for (const m of allMap.values()) {
+    if (m.online || m.id === state.selfId) onlineList.push({ ...m, online: true });
+    else offlineList.push({ ...m, online: false, channelId: null, speaking: false });
+  }
+
+  onlineList.sort((a, b) => {
     if (a.id === state.selfId) return -1;
     if (b.id === state.selfId) return 1;
     if (a.channelId && !b.channelId) return -1;
     if (!a.channelId && b.channelId) return 1;
-    return a.name.localeCompare(b.name, 'tr');
+    return (a.name || '').localeCompare(b.name || '', 'tr');
+  });
+  offlineList.sort((a, b) => {
+    if (a.isOwner && !b.isOwner) return -1;
+    if (!a.isOwner && b.isOwner) return 1;
+    return (a.name || '').localeCompare(b.name || '', 'tr');
   });
 
-  for (const m of list) {
+  const totalCount = onlineList.length + offlineList.length;
+  els.onlineTitle.textContent = `ÜYELER — ${totalCount}`;
+  const frag = document.createDocumentFragment();
+
+  const buildMemberRow = (m) => {
     const isSelf = m.id === state.selfId;
-    const ch = m.channelId ? state.channels.find((c) => c.id === m.channelId) : null;
+    const isOnline = Boolean(m.online);
+    const ch = isOnline && m.channelId ? state.channels.find((c) => c.id === m.channelId) : null;
 
     const row = document.createElement('div');
-    row.className = `online-member-row${m.speaking ? ' speaking' : ''}`;
+    row.className = `online-member-row${isOnline ? '' : ' offline'}${isOnline && m.speaking ? ' speaking' : ''}`;
     row.dataset.onlineSpeakId = m.id;
-    row.title = isSelf ? 'Profilini düzenle' : 'Ses ayarı için tıkla veya sağ tıkla';
+    row.title = isSelf
+      ? 'Profilini düzenle'
+      : isOnline
+        ? 'Ses ayarı için tıkla veya sağ tıkla'
+        : state.isOwner
+          ? 'Çevrimdışı üye • Sağ tıkla'
+          : 'Çevrimdışı';
 
     const left = document.createElement('div');
     left.className = 'online-member-left';
@@ -1312,7 +1668,7 @@ function renderRightOnline() {
     av.className = 'avatar-circle avatar-sm';
     renderAvatar(av, m.name, m.avatar);
     const dot = document.createElement('span');
-    dot.className = 'online-dot';
+    dot.className = `online-dot${isOnline ? '' : ' offline'}`;
     avWrap.append(av, dot);
 
     const meta = document.createElement('div');
@@ -1328,20 +1684,34 @@ function renderRightOnline() {
     }
     const sub = document.createElement('span');
     sub.className = `online-member-sub${ch ? ' in-voice' : ''}`;
-    sub.textContent = ch ? `🔊 ${ch.name}` : 'Çevrimiçi';
+    sub.textContent = !isOnline ? 'Çevrimdışı' : ch ? `🔊 ${ch.name}` : 'Çevrimiçi';
     meta.append(nm, sub);
     left.append(avWrap, meta);
 
     row.appendChild(left);
     if (!isSelf) {
       row.addEventListener('contextmenu', (e) => openUserContextMenu(e, m, row));
-      row.addEventListener('click', (e) => openUserContextMenu(e, m, row));
+      if (isOnline) row.addEventListener('click', (e) => openUserContextMenu(e, m, row));
     } else {
       row.addEventListener('click', () => openSettingsModal('profile'));
     }
+    return row;
+  };
 
-    frag.appendChild(row);
+  const onlineHead = document.createElement('div');
+  onlineHead.className = 'member-section-head';
+  onlineHead.textContent = `ÇEVRİMİÇİ — ${onlineList.length}`;
+  frag.appendChild(onlineHead);
+  for (const m of onlineList) frag.appendChild(buildMemberRow(m));
+
+  if (offlineList.length > 0) {
+    const offlineHead = document.createElement('div');
+    offlineHead.className = 'member-section-head';
+    offlineHead.textContent = `ÇEVRİMDIŞI — ${offlineList.length}`;
+    frag.appendChild(offlineHead);
+    for (const m of offlineList) frag.appendChild(buildMemberRow(m));
   }
+
   els.onlineList.replaceChildren(frag);
 }
 
@@ -1402,13 +1772,13 @@ async function ensureMic() {
 }
 
 function updateRelayState() {
-  if (!state.connectedServer || !state.activeChannelId) {
+  if (!state.connectedServer || !state.activeChannelId || !state.voiceServerId) {
     audioEngine.setRelayTransport(false);
     stopVideoRelaySender();
     return;
   }
   let needs = false;
-  for (const m of state.members.values()) {
+  for (const m of state.voicePeers.values()) {
     if (m.id !== state.selfId && m.channelId === state.activeChannelId && !m.p2pAudioFlowing) {
       needs = true;
       break;
@@ -1421,16 +1791,17 @@ function updateRelayState() {
 }
 
 function handleIncomingBinary(ab) {
-  if (!state.activeChannelId || ab.byteLength < 10) return;
+  if (!state.activeChannelId || !state.voiceServerId || ab.byteLength < 10) return;
   const b = new Uint8Array(ab);
-  const isAudio = b[0] === 0x43 && b[1] === 0x44 && b[2] === 0x41 && b[3] === 0x31; // CDA1
-  const isVideo = b[0] === 0x43 && b[1] === 0x44 && b[2] === 0x56 && b[3] === 0x31; // CDV1
-  if (!isAudio && !isVideo) return;
+  const isAudio = b[0] === 0x43 && b[1] === 0x44 && b[2] === 0x41 && b[3] === 0x31; // CDA1 (mic)
+  const isVideo = b[0] === 0x43 && b[1] === 0x44 && b[2] === 0x56 && b[3] === 0x31; // CDV1 (video)
+  const isScreenAudio = b[0] === 0x43 && b[1] === 0x44 && b[2] === 0x53 && b[3] === 0x31; // CDS1 (screen audio)
+  if (!isAudio && !isVideo && !isScreenAudio) return;
 
   const idLen = b[4];
   if (idLen === 0 || 5 + idLen >= ab.byteLength) return;
   const peerId = TEXT_DECODER.decode(b.subarray(5, 5 + idLen));
-  const peer = state.members.get(peerId);
+  const peer = state.voicePeers.get(peerId) || state.members.get(peerId);
   if (!peer || peer.channelId !== state.activeChannelId) return;
 
   if (isVideo) {
@@ -1438,7 +1809,22 @@ function handleIncomingBinary(ab) {
     return;
   }
 
-  // Audio relay frame
+  if (isScreenAudio) {
+    if (state.watchingPeerId !== peerId || 9 + idLen > ab.byteLength) return;
+    // If direct P2P WebRTC screen audio is already flowing, skip relay frames to prevent double audio!
+    if (peer.p2pAudioFlowing && peer.screenAudioStream) return;
+    audioEngine.setDirectStreamMuted(peerId, true);
+    const sr = new DataView(ab).getUint32(5 + idLen, true);
+    const off = 9 + idLen;
+    const len = Math.floor((ab.byteLength - off) / 2);
+    if (len <= 0) return;
+    const samples = new Int16Array(ab.slice(off, off + len * 2));
+    const pref = getStreamAudioPref(peer);
+    audioEngine.playScreenAudioRelayFrame(peerId, sr, samples, pref.volume, pref.muted);
+    return;
+  }
+
+  // Mic audio relay frame
   if (peer.p2pAudioFlowing || 9 + idLen > ab.byteLength) return;
   audioEngine.setDirectPeerMuted(peerId, true);
   const sr = new DataView(ab).getUint32(5 + idLen, true);
@@ -1465,12 +1851,28 @@ function setupMesh() {
   mesh.setSelfId(state.selfId);
 
   mesh.onRemoteAudio = (peerId, stream) => {
-    const p = state.members.get(peerId);
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
+    if (p?.screenStreamId && stream.id === p.screenStreamId) {
+      mesh.onRemoteScreenAudio(peerId, stream);
+      return;
+    }
     const vol = savedPeerVolumes[(p?.name || '').toLowerCase()] ?? 100;
     audioEngine.attachPeerAudio(peerId, stream, vol);
   };
+  mesh.onRemoteScreenAudio = (peerId, stream) => {
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
+    if (p) p.screenAudioStream = stream;
+    const pref = getStreamAudioPref(p || { id: peerId });
+    audioEngine.attachStreamAudio(peerId, stream, pref.volume, pref.muted, state.watchingPeerId === peerId);
+    if (p && !p.p2pAudioFlowing) audioEngine.setDirectStreamMuted(peerId, true);
+  };
+  mesh.onRemoteScreenAudioEnded = (peerId) => {
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
+    if (p) p.screenAudioStream = null;
+    audioEngine.detachStreamAudio(peerId);
+  };
   mesh.onRemoteVideo = (peerId, stream) => {
-    const p = state.members.get(peerId);
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
     if (!p) return;
     p.videos.set(stream.id, stream);
     p.webrtcVideoLive = false;
@@ -1489,32 +1891,35 @@ function setupMesh() {
     probe.play?.().catch(() => {});
   };
   mesh.onRemoteVideoEnded = (peerId, sid) => {
-    const p = state.members.get(peerId);
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
     if (p) { p.videos.delete(sid); p.webrtcVideoLive = false; }
     if (state.watchingPeerId === peerId) renderStreamStage();
   };
   mesh.onConnectionState = (peerId, st) => {
-    const p = state.members.get(peerId);
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
     if (!p) return;
     if (st !== 'connected') p.p2pAudioFlowing = false;
     updateRelayState();
   };
   mesh.onPeerStats = (peerId, stats) => {
-    const p = state.members.get(peerId);
+    const p = state.voicePeers.get(peerId) || state.members.get(peerId);
     if (!p) return;
     p.stats = stats;
     if (stats.packetsReceived > 20 && stats.deltaRecv > 0 && stats.deltaEnergy > 0.0005) {
       p.p2pAudioFlowing = true;
       p.usingRelay = false;
       audioEngine.setDirectPeerMuted(peerId, false);
+      audioEngine.setDirectStreamMuted(peerId, false);
       updateRelayState();
     }
     updatePingUI();
   };
 }
 
-async function joinVoiceChannel(channelId) {
+async function joinVoiceChannel(channelId, targetServerId = null) {
   if (!state.connectedServer) return;
+  const srvId = targetServerId || state.groupId;
+  if (!srvId) return;
   const wasInVoice = Boolean(state.activeChannelId);
   audioEngine.ensureContext();
   audioEngine.unlockAllPeerAudio();
@@ -1531,18 +1936,20 @@ async function joinVoiceChannel(channelId) {
   state.relayVideoStreams.clear();
   state.streamWatcherCount = 0;
   stopWatchingStream(false);
-  for (const m of state.members.values()) {
+  for (const m of state.voicePeers.values()) {
     audioEngine.detachPeerAudio(m.id);
-    m.videos.clear();
+    m.videos?.clear?.();
     m.stats = null;
     m.p2pAudioFlowing = false;
     m.usingRelay = false;
   }
+  state.voicePeers.clear();
   audioEngine.setRelayTransport(false);
   if (!mesh) setupMesh();
 
   wsSend({
     type: 'join-channel',
+    serverId: srvId,
     channelId,
     muted: state.muted,
     deafened: state.deafened,
@@ -1554,7 +1961,7 @@ async function joinVoiceChannel(channelId) {
 }
 
 function leaveVoiceChannel(playSfx = true) {
-  if (!state.activeChannelId) return;
+  if (!state.activeChannelId && !state.voiceServerId) return;
   if (playSfx) audioEngine.playSound('leave');
   wsSend({ type: 'leave-channel' });
   stopCamera();
@@ -1566,24 +1973,30 @@ function leaveVoiceChannel(playSfx = true) {
   stopLocalMusic();
   audioEngine.clearAllRelayAudio();
   state.relayVideoStreams.clear();
-  state.streamWatcherCount = 0;
-  stopWatchingStream(false);
-  for (const m of state.members.values()) {
+  for (const m of state.voicePeers.values()) {
     audioEngine.detachPeerAudio(m.id);
-    m.videos.clear();
+    m.videos?.clear?.();
     m.stats = null;
     m.p2pAudioFlowing = false;
     m.usingRelay = false;
   }
+  state.voicePeers.clear();
   audioEngine.setRelayTransport(false);
   if (els.modal.classList.contains('hidden')) {
     audioEngine.releaseMicrophone();
     state.micReady = false;
   }
 
-  const me = state.members.get(state.selfId);
-  if (me) { me.channelId = null; me.camOn = false; me.screenOn = false; me.speaking = false; }
+  if (state.voiceServerId === state.groupId) {
+    const me = state.members.get(state.selfId);
+    if (me) { me.channelId = null; me.camOn = false; me.screenOn = false; me.speaking = false; }
+    const regMe = state.registeredMembers.get(state.selfId);
+    if (regMe) { regMe.channelId = null; regMe.speaking = false; }
+  }
   state.activeChannelId = null;
+  state.voiceServerId = null;
+  state.voiceServerName = '';
+  state.voiceChannelName = '';
   state.speaking = false;
   stopLocalMusic();
   updateControlsUI();
@@ -1669,7 +2082,9 @@ function renderMusicPanel() {
   els.musicAudioBadge.classList.toggle('hidden', isYt);
   els.musicAudioBadge.textContent = cur.source === 'radio' ? '📻' : '🎵';
 
-  els.musicSrcBadge.textContent = cur.source === 'youtube' ? 'YouTube' : cur.source === 'radio' ? 'Radyo' : 'Ses Dosyası';
+  els.musicSrcBadge.textContent =
+    cur.providerLabel ||
+    (cur.source === 'youtube' ? 'YouTube' : cur.source === 'radio' ? 'Radyo' : 'Ses Dosyası');
   els.musicStatusBadge.textContent = ms.status === 'paused' ? 'Duraklatıldı' : 'Çalıyor';
   els.musicStatusBadge.classList.toggle('paused', ms.status === 'paused');
   els.musicTitle.textContent = cur.title || 'Parça';
@@ -1980,9 +2395,14 @@ function openWs() {
       stopRetry = true;
       // Render Free diski sıfırlandıysa bilgisayardaki yerel yedekten hesabı, sunucuları ve mesajları otomatik geri yükle!
       const restored = await tryRestoreFromPcBackup();
-      if (restored) {
+      if (restored.ok) {
         showToast('Sunucu yeniden başladı — kayıtların bilgisayarından geri yüklendi!', 'success');
         openWs();
+        return;
+      }
+      if (restored.transient) {
+        // Geçici ağ/bulut hatasında oturumu ASLA silme — tekrar dene!
+        scheduleReconnect();
         return;
       }
       await handleInvalidSession(msg.message || 'Oturumun geçersiz veya süresi dolmuş.');
@@ -2017,6 +2437,7 @@ function openWs() {
       if (typeof msg.serverNow === 'number') {
         state.serverClockOffsetMs = Math.round(msg.serverNow - Date.now());
       }
+      if (msg.serverId && state.voiceServerId && msg.serverId !== state.voiceServerId) return;
       if (msg.channelId !== state.activeChannelId) return;
       state.musicState = msg;
       initMusicPlayer();
@@ -2036,12 +2457,16 @@ function openWs() {
     } else if (msg.type === 'error') {
       showToast(msg.message || 'Hata', 'error');
     } else if (msg.type === 'no-servers') {
-      // Sunucu sıfırlandıysa ve PC yedeğinde kayıtlı sunucular varsa otomatik geri yükle
+      // Sunucu sıfırlandıysa ve PC yedeğinde silinmemiş sunucular varsa otomatik geri yükle
       const localBk = loadPcBackup();
-      if (!msg.notice && localBk.servers.length > 0 && restoreAttemptedForToken !== state.session?.sessionToken) {
-        const restored = await tryRestoreFromPcBackup();
-        if (restored) {
+      const removedSet = new Set(localBk.removedServerIds || []);
+      const recoverableServers = (localBk.servers || []).filter((s) => s?.id && !removedSet.has(s.id));
+      if (!msg.notice && recoverableServers.length > 0 && reconciledServersForToken !== state.session?.sessionToken) {
+        reconciledServersForToken = state.session?.sessionToken || 'done';
+        const restored = await tryRestoreFromPcBackup(true);
+        if (restored.ok) {
           showToast('Sunucuların bilgisayarındaki yedekten geri yüklendi!', 'success');
+          if (localBk.lastServerId) state.groupId = localBk.lastServerId;
           openWs();
           return;
         }
@@ -2060,11 +2485,33 @@ function openWs() {
       state.activeTextChannelId = null;
       state.isOwner = false;
       state.members.clear();
+      state.registeredMembers.clear();
       syncProfileUI(false);
       showScreen('no-servers', '', msg.notice || 'Yeni bir sunucu kur veya arkadaşının davet koduyla katıl.');
       if (msg.notice) showToast(msg.notice);
     } else if (msg.type === 'server-snapshot') {
-      const prevCh = state.hasEverConnected && state.groupId === msg.groupId ? state.activeChannelId : null;
+      const prevVoiceSrv = state.hasEverConnected ? state.voiceServerId : null;
+      const prevVoiceCh = state.hasEverConnected ? state.activeChannelId : null;
+      const incomingServers = Array.isArray(msg.servers) ? msg.servers : state.servers;
+
+      // Eğer bulut sunucusu kısmen sıfırlandıysa (ör. başka biri 1 sunucu kurtardı ama bizim oluşturduğumuz diğer sunucular eksikse),
+      // yerel yedekteki eksik sunucuları otomatik geri yükleyip tekrar aç!
+      if (state.session && reconciledServersForToken !== state.session.sessionToken) {
+        reconciledServersForToken = state.session.sessionToken;
+        const localBk = loadPcBackup();
+        const removedSet = new Set(localBk.removedServerIds || []);
+        const serverIdSet = new Set(incomingServers.map((s) => s.id));
+        const missingLocal = (localBk.servers || []).filter((s) => s?.id && !removedSet.has(s.id) && !serverIdSet.has(s.id));
+        if (missingLocal.length > 0) {
+          const restored = await tryRestoreFromPcBackup(true);
+          if (restored.ok) {
+            const preferredId = localBk.lastServerId || msg.groupId;
+            if (preferredId) wsSend({ type: 'open-server', serverId: preferredId });
+            return;
+          }
+        }
+      }
+
       state.connectedServer = true;
       state.hasEverConnected = true;
       state.selfId = msg.selfId;
@@ -2073,7 +2520,7 @@ function openWs() {
         if (typeof msg.user.avatar === 'string') profile.avatar = msg.user.avatar;
         saveJson(STORAGE_PROFILE, profile);
       }
-      state.servers = Array.isArray(msg.servers) ? msg.servers : state.servers;
+      state.servers = incomingServers;
       state.groupId = msg.groupId;
       state.serverName = msg.serverName || 'ÇakmaDC Sunucusu';
       state.serverIcon = msg.serverIcon || '';
@@ -2084,9 +2531,16 @@ function openWs() {
       state.musicBots = Array.isArray(msg.musicBots) ? msg.musicBots : [];
       if (typeof msg.serverNow === 'number') state.serverClockOffsetMs = Math.round(msg.serverNow - Date.now());
       state.maxPeersPerChannel = msg.maxPeersPerChannel || 12;
+
       state.members.clear();
-      state.relayVideoStreams.clear();
-      for (const m of msg.members || []) state.members.set(m.id, { ...m, videos: new Map(), stats: null });
+      for (const m of msg.members || []) {
+        const existingVp = state.voiceServerId === msg.groupId ? state.voicePeers.get(m.id) : null;
+        state.members.set(m.id, existingVp ? Object.assign(existingVp, m) : { ...m, videos: new Map(), stats: null });
+      }
+      state.registeredMembers.clear();
+      for (const rm of msg.registeredMembers || []) {
+        state.registeredMembers.set(rm.id, { ...rm });
+      }
 
       const nextChatKey = `${state.groupId}:${state.activeTextChannelId}`;
       const isSameChannelReconnect =
@@ -2113,9 +2567,26 @@ function openWs() {
       syncProfileUI(false);
       updateControlsUI();
       renderAll();
+      schedulePcBackupSave(true);
+
+      // Eğer ağ kopup geri geldiyse (sunucu voiceState=null iken istemcide aktif ses vardı), önceki ses kanalına geri dön
+      if (!msg.voiceState && prevVoiceSrv && prevVoiceCh && state.servers.some((s) => s.id === prevVoiceSrv)) {
+        joinVoiceChannel(prevVoiceCh, prevVoiceSrv);
+      }
+    } else if (msg.type === 'registered-members-updated') {
+      if (msg.serverId !== state.groupId) return;
+      state.registeredMembers.clear();
+      for (const rm of msg.registeredMembers || []) {
+        state.registeredMembers.set(rm.id, { ...rm });
+      }
+      renderRightOnline();
       schedulePcBackupSave();
-      // İlk açılışta sesli kanala OTOMATİK BAĞLANMA; sadece aktif konuşma sırasında ağ kopup geri gelirse ses kanalına dön
-      if (prevCh && state.channels.some((c) => c.id === prevCh)) joinVoiceChannel(prevCh);
+    } else if (msg.type === 'registered-member-removed') {
+      if (msg.serverId !== state.groupId) return;
+      state.registeredMembers.delete(msg.userId);
+      state.members.delete(msg.userId);
+      renderMembers();
+      schedulePcBackupSave();
     } else if (msg.type === 'text-channel-opened') {
       if (msg.serverId !== state.groupId) return;
       state.activeTextChannelId = msg.channelId;
@@ -2128,6 +2599,7 @@ function openWs() {
       state.loadingOlderHistory = false;
       renderTextChannels();
       renderChatHistory();
+      schedulePcBackupSave();
     } else if (msg.type === 'invites-list' || msg.type === 'invite-created') {
       if (msg.type === 'invite-created' && msg.invite?.code) {
         showToast(`Yeni davet kodu üretildi: ${msg.invite.code}`, 'success');
@@ -2135,22 +2607,22 @@ function openWs() {
       renderInvitesList(msg.serverId, msg.invites || [], Boolean(msg.isOwner));
     } else if (msg.type === 'server-deleted' || msg.type === 'kicked' || msg.type === 'server-left') {
       const wasActive = msg.serverId === state.groupId;
+      const wasVoice = msg.serverId === state.voiceServerId;
       state.servers = Array.isArray(msg.servers) ? msg.servers : [];
+      markServerExplicitlyRemoved(msg.serverId);
       const notice = msg.type === 'kicked'
         ? `"${msg.serverName || 'Sunucu'}" sunucusundan çıkarıldın.`
         : msg.type === 'server-left'
           ? `"${msg.serverName || 'Sunucu'}" sunucusundan ayrıldın.`
           : `"${msg.serverName || 'Sunucu'}" silindi.`;
       showToast(notice, msg.type === 'kicked' ? 'error' : '');
-      if (msg.type === 'server-deleted' || msg.type === 'server-left') {
-        schedulePcBackupSave();
-      }
+      if (wasVoice) leaveVoiceChannel(false);
       if (wasActive) {
-        leaveVoiceChannel(false);
         state.groupId = null;
         state.activeTextChannelId = null;
         state.chatKey = null;
         state.members.clear();
+        state.registeredMembers.clear();
         if (state.servers.length > 0) {
           switchToServer(state.servers[0].id);
         } else {
@@ -2175,14 +2647,45 @@ function openWs() {
       syncVideoRelaySender();
       if (state.watchingPeerId === state.selfId) renderStreamStage();
     } else if (msg.type === 'voice-joined') {
+      state.voiceServerId = msg.serverId || state.groupId;
+      state.voiceServerName = msg.serverName || state.servers.find((s) => s.id === state.voiceServerId)?.name || state.serverName;
       state.activeChannelId = msg.channelId;
-      const me = state.members.get(state.selfId);
-      if (me) me.channelId = msg.channelId;
+      state.voiceChannelName = msg.channelName || state.channels.find((c) => c.id === msg.channelId)?.name || msg.channelId;
+
+      state.voicePeers.clear();
+      const selfPeer = {
+        id: state.selfId,
+        name: profile.name || 'Misafir',
+        avatar: profile.avatar || '',
+        channelId: msg.channelId,
+        muted: state.muted,
+        deafened: state.deafened,
+        camOn: state.camOn,
+        screenOn: state.screenOn,
+        speaking: state.speaking,
+        videos: new Map(),
+        stats: null,
+      };
+      state.voicePeers.set(state.selfId, selfPeer);
+
+      if (state.voiceServerId === state.groupId) {
+        const me = state.members.get(state.selfId);
+        if (me) me.channelId = msg.channelId;
+        const regMe = state.registeredMembers.get(state.selfId);
+        if (regMe) regMe.channelId = msg.channelId;
+      }
+
       if (!mesh) setupMesh();
       mesh.setSelfId(state.selfId);
       for (const p of msg.peers || []) {
-        if (!state.members.has(p.id)) state.members.set(p.id, { ...p, videos: new Map(), stats: null });
-        else Object.assign(state.members.get(p.id), p);
+        const peerObj = { ...p, videos: new Map(), stats: null };
+        state.voicePeers.set(p.id, peerObj);
+        if (state.voiceServerId === state.groupId) {
+          if (!state.members.has(p.id)) state.members.set(p.id, peerObj);
+          else Object.assign(state.members.get(p.id), p);
+          const regP = state.registeredMembers.get(p.id);
+          if (regP) Object.assign(regP, p, { online: true });
+        }
         mesh.createPeer(p.id);
       }
       updateControlsUI();
@@ -2197,83 +2700,139 @@ function openWs() {
       }
       audioEngine.playSound('join');
     } else if (msg.type === 'member-joined') {
-      state.members.set(msg.member.id, { ...msg.member, videos: new Map(), stats: null });
-      renderMembers();
+      const m = msg.member;
+      if (!msg.serverId || msg.serverId === state.groupId) {
+        const ex = state.members.get(m.id);
+        if (ex) Object.assign(ex, m);
+        else state.members.set(m.id, { ...m, videos: new Map(), stats: null });
+        const reg = state.registeredMembers.get(m.id);
+        if (reg) Object.assign(reg, m, { online: true });
+        else state.registeredMembers.set(m.id, { ...m, online: true });
+        renderMembers();
+      }
     } else if (msg.type === 'member-moved') {
       const m = msg.member;
-      const ex = state.members.get(m.id);
-      if (ex) Object.assign(ex, m);
-      else state.members.set(m.id, { ...m, videos: new Map(), stats: null });
+      const isViewedSrv = !msg.serverId || msg.serverId === state.groupId;
+      const isVoiceSrv = Boolean(state.voiceServerId && (!msg.serverId || msg.serverId === state.voiceServerId));
 
-      if (state.activeChannelId && msg.toChannelId === state.activeChannelId) {
-        if (!mesh) setupMesh();
-        mesh.createPeer(m.id);
-        audioEngine.playSound('join');
+      if (isViewedSrv) {
+        const ex = state.members.get(m.id);
+        if (ex) Object.assign(ex, m);
+        else state.members.set(m.id, { ...m, videos: new Map(), stats: null });
+        const reg = state.registeredMembers.get(m.id);
+        if (reg) Object.assign(reg, m, { online: true });
       }
-      if (state.activeChannelId && msg.fromChannelId === state.activeChannelId && msg.toChannelId !== state.activeChannelId) {
-        mesh?.removePeer(m.id);
-        audioEngine.detachPeerAudio(m.id);
-        state.relayVideoStreams.delete(`${m.id}:1`);
-        state.relayVideoStreams.delete(`${m.id}:2`);
-        const p = state.members.get(m.id);
-        if (p) { p.videos.clear(); p.stats = null; p.p2pAudioFlowing = false; p.usingRelay = false; }
-        audioEngine.playSound('leave');
+
+      if (isVoiceSrv && state.activeChannelId) {
+        if (msg.toChannelId === state.activeChannelId) {
+          const vp = state.voicePeers.get(m.id);
+          if (vp) Object.assign(vp, m);
+          else state.voicePeers.set(m.id, { ...m, videos: new Map(), stats: null });
+          if (!mesh) setupMesh();
+          mesh.createPeer(m.id);
+          audioEngine.playSound('join');
+        }
+        if (msg.fromChannelId === state.activeChannelId && msg.toChannelId !== state.activeChannelId) {
+          mesh?.removePeer(m.id);
+          audioEngine.detachPeerAudio(m.id);
+          state.relayVideoStreams.delete(`${m.id}:1`);
+          state.relayVideoStreams.delete(`${m.id}:2`);
+          const vp = state.voicePeers.get(m.id);
+          if (vp) { vp.videos?.clear?.(); vp.stats = null; vp.p2pAudioFlowing = false; vp.usingRelay = false; }
+          state.voicePeers.delete(m.id);
+          audioEngine.playSound('leave');
+        }
+        updateRelayState();
+        updatePingUI();
+        renderStreamStage();
       }
-      updateRelayState();
-      updatePingUI();
-      renderMembers();
-      renderStreamStage();
+      if (isViewedSrv) renderMembers();
     } else if (msg.type === 'member-left') {
-      const p = state.members.get(msg.peerId);
-      const wasIn = p && state.activeChannelId && p.channelId === state.activeChannelId;
-      state.members.delete(msg.peerId);
-      state.relayVideoStreams.delete(`${msg.peerId}:1`);
-      state.relayVideoStreams.delete(`${msg.peerId}:2`);
-      if (wasIn) {
+      const isViewedSrv = !msg.serverId || msg.serverId === state.groupId;
+      const isVoiceSrv = Boolean(state.voiceServerId && (!msg.serverId || msg.serverId === state.voiceServerId));
+
+      const vp = isVoiceSrv ? state.voicePeers.get(msg.peerId) : null;
+      const wasInVoice = Boolean(vp && state.activeChannelId && vp.channelId === state.activeChannelId);
+
+      if (isViewedSrv) {
+        state.members.delete(msg.peerId);
+        const reg = state.registeredMembers.get(msg.peerId);
+        if (reg) {
+          reg.online = false;
+          reg.channelId = null;
+          reg.speaking = false;
+          reg.camOn = false;
+          reg.screenOn = false;
+        }
+      }
+      if (wasInVoice) {
+        state.voicePeers.delete(msg.peerId);
+        state.relayVideoStreams.delete(`${msg.peerId}:1`);
+        state.relayVideoStreams.delete(`${msg.peerId}:2`);
         mesh?.removePeer(msg.peerId);
         audioEngine.detachPeerAudio(msg.peerId);
         audioEngine.playSound('leave');
+        updateRelayState();
+        updatePingUI();
+        renderStreamStage();
       }
-      updateRelayState();
-      updatePingUI();
-      renderMembers();
-      if (wasIn) renderStreamStage();
+      if (isViewedSrv) renderMembers();
     } else if (msg.type === 'member-state') {
       const m = msg.member;
-      const ex = state.members.get(m.id);
-      if (!ex) return;
-      const onlySpeak = ex.name === m.name && ex.avatar === m.avatar && ex.muted === m.muted && ex.deafened === m.deafened &&
-        ex.camOn === m.camOn && ex.screenOn === m.screenOn && ex.camStreamId === m.camStreamId && ex.screenStreamId === m.screenStreamId;
-      const startedScreen = !ex.screenOn && m.screenOn;
-      const startedCam = !ex.camOn && m.camOn;
-      const videoChanged = ex.camOn !== m.camOn || ex.screenOn !== m.screenOn;
-      Object.assign(ex, m);
-      if (onlySpeak) {
-        updateSpeakingVisuals(m.id, m.speaking);
-      } else {
+      const isViewedSrv = !msg.serverId || msg.serverId === state.groupId;
+      const isVoiceSrv = Boolean(state.voiceServerId && (!msg.serverId || msg.serverId === state.voiceServerId));
+
+      const exViewed = isViewedSrv ? state.members.get(m.id) : null;
+      const exVoice = isVoiceSrv ? state.voicePeers.get(m.id) : null;
+      const ref = exVoice || exViewed;
+      if (!ref) return;
+
+      const onlySpeak = ref.name === m.name && ref.avatar === m.avatar && ref.muted === m.muted && ref.deafened === m.deafened &&
+        ref.camOn === m.camOn && ref.screenOn === m.screenOn && ref.camStreamId === m.camStreamId && ref.screenStreamId === m.screenStreamId;
+      const startedScreen = !ref.screenOn && m.screenOn;
+      const startedCam = !ref.camOn && m.camOn;
+      const videoChanged = ref.camOn !== m.camOn || ref.screenOn !== m.screenOn;
+
+      if (exVoice) {
+        Object.assign(exVoice, m);
         if (!m.camOn) {
-          if (ex.camStreamId) ex.videos.delete(ex.camStreamId);
+          if (exVoice.camStreamId) exVoice.videos?.delete?.(exVoice.camStreamId);
           state.relayVideoStreams.delete(`${m.id}:2`);
         }
         if (!m.screenOn) {
-          if (ex.screenStreamId) ex.videos.delete(ex.screenStreamId);
+          if (exVoice.screenStreamId) exVoice.videos?.delete?.(exVoice.screenStreamId);
+          exVoice.screenAudioStream = null;
+          audioEngine.detachStreamAudio(m.id);
           state.relayVideoStreams.delete(`${m.id}:1`);
         }
-        if (m.id !== state.selfId && state.activeChannelId && ex.channelId === state.activeChannelId) {
+      }
+      if (exViewed) {
+        Object.assign(exViewed, m);
+      }
+      if (isViewedSrv) {
+        const reg = state.registeredMembers.get(m.id);
+        if (reg) Object.assign(reg, m, { online: true });
+      }
+
+      if (onlySpeak) {
+        if (isViewedSrv) updateSpeakingVisuals(m.id, m.speaking);
+      } else {
+        if (isVoiceSrv && m.id !== state.selfId && state.activeChannelId && exVoice && exVoice.channelId === state.activeChannelId) {
           if (startedScreen) showToast(`${m.name} ekran yayını başlattı — izlemek için sol menüden tıkla`);
           else if (startedCam) showToast(`${m.name} kamerasını açtı — izlemek için sol menüden tıkla`);
         }
-        renderMembers();
-        if (videoChanged && state.watchingPeerId === m.id) renderStreamStage();
+        if (isViewedSrv) renderMembers();
+        if (isVoiceSrv && videoChanged && state.watchingPeerId === m.id) renderStreamStage();
       }
     } else if (msg.type === 'channels-updated') {
+      if (msg.serverId && msg.serverId !== state.groupId) return;
       state.channels = msg.channels || [];
       if (Array.isArray(msg.textChannels)) state.textChannels = msg.textChannels;
       if (msg.deletedId && msg.deletedId === state.activeTextChannelId && state.textChannels.length > 0) {
         wsSend({ type: 'open-text-channel', channelId: state.textChannels[0].id });
       }
       renderMembers();
-      schedulePcBackupSave();
+      schedulePcBackupSave(true);
     } else if (msg.type === 'server-renamed') {
       const targetSrv = state.servers.find((s) => s.id === msg.groupId);
       if (targetSrv) {
@@ -2284,14 +2843,20 @@ function openWs() {
         state.serverName = msg.serverName || state.serverName;
         if (typeof msg.serverIcon === 'string') state.serverIcon = msg.serverIcon;
       }
+      if (msg.groupId === state.voiceServerId) {
+        state.voiceServerName = msg.serverName || state.voiceServerName;
+        updateControlsUI();
+      }
       renderGroupRail();
       renderChannels();
+      schedulePcBackupSave(true);
     } else if (msg.type === 'signal') {
-      if (state.activeChannelId) {
+      if (state.activeChannelId && (!msg.serverId || msg.serverId === state.voiceServerId)) {
         if (!mesh) setupMesh();
         await mesh.handleSignal(msg.from, msg);
       }
     } else if (msg.type === 'chat') {
+      if (msg.serverId && msg.serverId !== state.groupId) return;
       if (msg.channelId && msg.channelId !== state.activeTextChannelId) return;
       if (msg.id && state.seenMsgIds.has(msg.id)) return;
       appendChat(msg, true);
@@ -2323,7 +2888,14 @@ async function handleInvalidSession(reason = 'Oturum geçersiz.') {
   state.groupId = null;
   state.activeTextChannelId = null;
   state.selfId = null;
+  state.voiceServerId = null;
+  state.voiceServerName = '';
+  state.voiceChannelName = '';
   state.members.clear();
+  state.registeredMembers.clear();
+  state.voicePeers.clear();
+  restoreAttemptedForToken = null;
+  reconciledServersForToken = null;
   if (ws) {
     const old = ws;
     ws = null;
@@ -2373,6 +2945,8 @@ function toggleMute() {
   }
   const me = state.members.get(state.selfId);
   if (me) { me.muted = state.muted; me.deafened = state.deafened; }
+  const vpMe = state.voicePeers.get(state.selfId);
+  if (vpMe) { vpMe.muted = state.muted; vpMe.deafened = state.deafened; }
   updateControlsUI();
   sendSelfState();
   renderChannels();
@@ -2384,6 +2958,8 @@ function toggleDeafen() {
   audioEngine.playSound(state.deafened ? 'deafen' : 'undeafen');
   const me = state.members.get(state.selfId);
   if (me) me.deafened = state.deafened;
+  const vpMe = state.voicePeers.get(state.selfId);
+  if (vpMe) vpMe.deafened = state.deafened;
   updateControlsUI();
   sendSelfState();
   renderChannels();
@@ -2446,12 +3022,25 @@ async function toggleScreenShare() {
   }
   try {
     const is720 = audioEngine.settings.screenQuality === '720_30';
-    state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
-      video: is720
-        ? { width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, frameRate: { ideal: 30, max: 30 } }
-        : { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: 60, max: 60 } },
-      audio: true,
-    });
+    const videoConstraints = is720
+      ? { width: { ideal: 1280, max: 1280 }, height: { ideal: 720, max: 720 }, frameRate: { ideal: 30, max: 30 } }
+      : { width: { ideal: 1920, max: 1920 }, height: { ideal: 1080, max: 1080 }, frameRate: { ideal: 60, max: 60 } };
+    try {
+      state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: {
+          echoCancellation: false,
+          noiseSuppression: false,
+          autoGainControl: false,
+        },
+        systemAudio: 'include',
+      });
+    } catch {
+      state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+        video: videoConstraints,
+        audio: true,
+      });
+    }
     const vt = state.localScreenStream.getVideoTracks()[0];
     if (vt) {
       try { vt.contentHint = 'motion'; } catch {}
@@ -2463,19 +3052,28 @@ async function toggleScreenShare() {
         renderAll();
       };
     }
+    const hasAudio = state.localScreenStream.getAudioTracks().length > 0;
     state.screenOn = true;
     const me = state.members.get(state.selfId);
     if (me) me.screenOn = true;
+    const vpMe = state.voicePeers.get(state.selfId);
+    if (vpMe) vpMe.screenOn = true;
     mesh?.setScreenStream(state.localScreenStream);
     sendSelfState();
     updateControlsUI();
     syncVideoRelaySender();
     renderMembers();
-    showToast('Ekran paylaşımı başladı — arkadaşların soldan tıklayıp izleyebilir!', 'success');
+    showToast(
+      hasAudio
+        ? 'Ekran paylaşımı (sesli) başladı — arkadaşların soldan tıklayıp izleyebilir!'
+        : 'Ekran paylaşımı başladı (ses seçilmedi — sistem sesi için paylaşım ekranında "Sesi paylaş"ı aç)',
+      'success'
+    );
   } catch {}
 }
 
 function stopScreenShare() {
+  audioEngine.stopScreenAudioRelay();
   if (state.localScreenStream) {
     state.localScreenStream.getTracks().forEach((t) => t.stop());
     state.localScreenStream = null;
@@ -2483,6 +3081,8 @@ function stopScreenShare() {
   state.screenOn = false;
   const me = state.members.get(state.selfId);
   if (me) me.screenOn = false;
+  const vpMe = state.voicePeers.get(state.selfId);
+  if (vpMe) vpMe.screenOn = false;
   mesh?.setScreenStream(null);
 }
 
@@ -2940,10 +3540,29 @@ async function populateDevices() {
   fill(els.setVidDev, cameras, audioEngine.settings.videoDeviceId, 'Kamera');
 }
 
-// ===================== KEYBINDS (IN-APP + WINDOWS GLOBAL) =====================
+// ===================== KEYBINDS (IN-APP + WINDOWS GLOBAL, KEYBOARD + MOUSE) =====================
 const MODIFIER_CODES = new Set(['ControlLeft', 'ControlRight', 'ShiftLeft', 'ShiftRight', 'AltLeft', 'AltRight', 'MetaLeft', 'MetaRight']);
 
+function mouseButtonToCode(button) {
+  if (button === 0) return 'MouseLeft';
+  if (button === 1) return 'MouseMiddle';
+  if (button === 2) return 'MouseRight';
+  if (button === 3) return 'Mouse4';
+  if (button === 4) return 'Mouse5';
+  return null;
+}
+
+function formatMouseCode(code) {
+  if (code === 'MouseLeft') return 'Mouse Sol';
+  if (code === 'MouseMiddle') return 'Mouse Orta';
+  if (code === 'MouseRight') return 'Mouse Sağ';
+  if (code === 'Mouse4') return 'Mouse 4 (Geri)';
+  if (code === 'Mouse5') return 'Mouse 5 (İleri)';
+  return code;
+}
+
 function formatKeyCode(code, key) {
+  if (code.startsWith('Mouse')) return formatMouseCode(code);
   if (code.startsWith('Key')) return code.slice(3);
   if (code.startsWith('Digit')) return code.slice(5);
   if (code.startsWith('Numpad')) return 'Num ' + code.slice(6);
@@ -2973,9 +3592,45 @@ function eventToKeybind(e) {
   };
 }
 
+function mouseEventToKeybind(e) {
+  const code = mouseButtonToCode(e.button);
+  if (!code) return null;
+  // Plain Left Click (without Ctrl/Alt/Shift) shouldn't trap normal clicking
+  if (code === 'MouseLeft' && !e.ctrlKey && !e.altKey && !e.shiftKey) return null;
+  const partsLabel = [];
+  const partsAccel = [];
+  if (e.ctrlKey) { partsLabel.push('Ctrl'); partsAccel.push('Control'); }
+  if (e.altKey) { partsLabel.push('Alt'); partsAccel.push('Alt'); }
+  if (e.shiftKey) { partsLabel.push('Shift'); partsAccel.push('Shift'); }
+  partsLabel.push(formatMouseCode(code));
+  partsAccel.push(code);
+  return {
+    code,
+    ctrl: e.ctrlKey,
+    alt: e.altKey,
+    shift: e.shiftKey,
+    label: partsLabel.join(' + '),
+    accel: partsAccel.join('+'),
+  };
+}
+
 function keybindMatchesEvent(kb, e) {
   if (!kb || !kb.code) return false;
   return e.code === kb.code && Boolean(kb.ctrl) === e.ctrlKey && Boolean(kb.alt) === e.altKey && Boolean(kb.shift) === e.shiftKey;
+}
+
+function keybindMatchesMouseEvent(kb, e) {
+  if (!kb || !kb.code || !kb.code.startsWith('Mouse')) return false;
+  const code = mouseButtonToCode(e.button);
+  if (!code) return false;
+  return code === kb.code && Boolean(kb.ctrl) === e.ctrlKey && Boolean(kb.alt) === e.altKey && Boolean(kb.shift) === e.shiftKey;
+}
+
+function isMouseCodeBound(code) {
+  if (!code || !code.startsWith('Mouse')) return false;
+  if (audioEngine.settings.inputMode === 'ptt' && audioEngine.settings.pttKey === code) return true;
+  const kbs = audioEngine.settings.keybinds || {};
+  return Object.values(kbs).some((kb) => kb && kb.code === code);
 }
 
 function runShortcutAction(action) {
@@ -3000,6 +3655,10 @@ async function syncGlobalShortcutsToDesktop() {
       showToast('Bazı kısayol tuşları sistem tarafından ayrılmış', 'error');
     }
   } catch {}
+  try {
+    const pttCode = audioEngine.settings.inputMode === 'ptt' ? (audioEngine.settings.pttKey || null) : null;
+    await tauriInvoke('set_global_ptt', { code: pttCode });
+  } catch {}
 }
 
 function renderKeybindsUI() {
@@ -3010,7 +3669,7 @@ function renderKeybindsUI() {
     const isRec = state.recordingKeybindAction === act;
     btn.classList.toggle('recording', isRec);
     btn.classList.toggle('empty', !isRec && !kb);
-    btn.textContent = isRec ? 'Tuşlara bas...' : kb ? kb.label : 'Tuş Ata';
+    btn.textContent = isRec ? 'Tuş veya mouse...' : kb ? kb.label : 'Tuş Ata';
     const clr = document.querySelector(`.kb-clear-btn[data-kb-clear="${act}"]`);
     if (clr) clr.classList.toggle('hidden', !kb);
   });
@@ -3113,9 +3772,10 @@ function stopResourcePolling() {
 function closeSettingsModal() {
   stopResourcePolling();
   els.modal.classList.add('hidden');
+  const wasRecording = Boolean(state.recordingPttKey || state.recordingKeybindAction);
   state.recordingPttKey = false;
-  if (state.recordingKeybindAction) {
-    state.recordingKeybindAction = null;
+  state.recordingKeybindAction = null;
+  if (wasRecording) {
     syncGlobalShortcutsToDesktop();
   }
   if (audioEngine.isTestingMic) {
@@ -3160,6 +3820,7 @@ async function initDesktop() {
 
   if (tauriListen) {
     tauriListen('global-action', (ev) => runShortcutAction(ev.payload));
+    tauriListen('global-ptt', (ev) => audioEngine.setExternalPttPressed(Boolean(ev.payload)));
     tauriListen('deep-link-invite', (ev) => handleIncomingInviteCode(ev.payload));
     tauriListen('window-visibility', (ev) => setAppHidden(!ev.payload));
   }
@@ -3179,9 +3840,15 @@ function bindEvents() {
   audioEngine.onSpeakingChange = (sp) => {
     state.speaking = sp;
     if (state.connectedServer && state.activeChannelId) {
-      const me = state.members.get(state.selfId);
-      if (me) me.speaking = sp;
-      updateSpeakingVisuals(state.selfId, sp);
+      const vpMe = state.voicePeers.get(state.selfId);
+      if (vpMe) vpMe.speaking = sp;
+      if (state.voiceServerId === state.groupId) {
+        const me = state.members.get(state.selfId);
+        if (me) me.speaking = sp;
+        const regMe = state.registeredMembers.get(state.selfId);
+        if (regMe) regMe.speaking = sp;
+        updateSpeakingVisuals(state.selfId, sp);
+      }
       sendSelfState();
     }
   };
@@ -3398,6 +4065,11 @@ function bindEvents() {
   els.btnSbInvite.addEventListener('click', () => openInviteModal(state.groupId));
   els.copyInviteBtn.addEventListener('click', () => openInviteModal(state.groupId));
   els.btnLeaveVoice.addEventListener('click', () => leaveVoiceChannel(true));
+  els.voiceChSub.addEventListener('click', () => {
+    if (state.voiceServerId && state.voiceServerId !== state.groupId) {
+      switchToServer(state.voiceServerId);
+    }
+  });
   els.btnLogout.addEventListener('click', logoutSession);
   els.sbProfBtn.addEventListener('click', () => openSettingsModal('profile'));
   els.btnSettings.addEventListener('click', () => openSettingsModal('audio'));
@@ -3420,8 +4092,50 @@ function bindEvents() {
   };
   els.streamFsBtn.addEventListener('click', toggleStreamFs);
   els.streamVideoWrap.addEventListener('dblclick', toggleStreamFs);
+  els.streamVideoWrap.addEventListener('contextmenu', openStreamContextMenu);
+  els.streamStage.addEventListener('contextmenu', openStreamContextMenu);
+  els.streamAudioPill.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const rect = els.streamAudioPill.getBoundingClientRect();
+    openStreamContextMenu({
+      preventDefault() {},
+      stopPropagation() {},
+      clientX: rect.left,
+      clientY: rect.bottom + 6,
+    });
+  });
+  els.sCtxVolSlider.addEventListener('input', () => {
+    const target = state.streamCtxTargetPeer;
+    if (!target) return;
+    const v = Number(els.sCtxVolSlider.value);
+    applyStreamAudioPref(target, v, v === 0);
+  });
+  els.sCtxMuteBtn.addEventListener('click', () => {
+    const target = state.streamCtxTargetPeer;
+    if (!target) return;
+    const pref = getStreamAudioPref(target);
+    const nextMuted = !(pref.muted || pref.volume === 0);
+    applyStreamAudioPref(target, nextMuted ? 0 : (pref.volume > 0 ? pref.volume : 100), nextMuted);
+  });
+  els.sCtxResetBtn.addEventListener('click', () => {
+    if (state.streamCtxTargetPeer) applyStreamAudioPref(state.streamCtxTargetPeer, 100, false);
+  });
+  els.sCtxBoostBtn.addEventListener('click', () => {
+    if (state.streamCtxTargetPeer) applyStreamAudioPref(state.streamCtxTargetPeer, 150, false);
+  });
+  els.sCtxFsBtn.addEventListener('click', () => {
+    closeAllContextMenus();
+    toggleStreamFs();
+  });
+  els.sCtxLeaveBtn.addEventListener('click', () => {
+    closeAllContextMenus();
+    stopWatchingStream(true);
+  });
   document.addEventListener('fullscreenchange', () => {
     els.streamFsBtn.textContent = document.fullscreenElement === els.streamStage ? 'Küçült' : 'Tam Ekran';
+    if (!document.fullscreenElement && els.sCtxMenu.parentElement !== document.body) {
+      document.body.appendChild(els.sCtxMenu);
+    }
   });
 
   els.chatFileBtn.addEventListener('click', () => els.chatFileIn.click());
@@ -3597,7 +4311,7 @@ function bindEvents() {
     if (ok) wsSend({ type: 'kick-member', targetUserId: target.id });
   });
   window.addEventListener('pointerdown', (e) => {
-    if (!e.target.closest('#user-ctx-menu') && !e.target.closest('#group-ctx-menu')) {
+    if (!e.target.closest('#user-ctx-menu') && !e.target.closest('#group-ctx-menu') && !e.target.closest('#stream-ctx-menu')) {
       closeAllContextMenus();
     }
   });
@@ -3605,9 +4319,20 @@ function bindEvents() {
   window.addEventListener('keydown', (e) => {
     if (state.recordingPttKey) {
       e.preventDefault(); e.stopPropagation();
-      const label = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toUpperCase() : e.code;
+      if (e.key === 'Escape') {
+        state.recordingPttKey = false;
+        syncSettingsUI();
+        syncGlobalShortcutsToDesktop();
+        return;
+      }
+      if (MODIFIER_CODES.has(e.code)) return;
+      const label = e.key === ' ' ? 'Space' : e.key.length === 1 ? e.key.toUpperCase() : formatKeyCode(e.code, e.key);
       state.recordingPttKey = false;
-      applySetting({ pttKey: e.code, pttKeyLabel: label });
+      applySetting({ pttKey: e.code, pttKeyLabel: label }).then(() => {
+        syncGlobalShortcutsToDesktop();
+        audioEngine.playSound('click');
+        showToast(`Bas-Konuş tuşu atandı: ${label}`, 'success');
+      });
       return;
     }
     if (state.recordingKeybindAction) {
@@ -3635,7 +4360,7 @@ function bindEvents() {
       if (!els.confirmModal.classList.contains('hidden')) { closeConfirmModal(false); return; }
       if (!els.cropModal.classList.contains('hidden')) { closeImageCropper(null); return; }
       if (!els.lightbox.classList.contains('hidden')) { closeLightbox(); return; }
-      if (!els.ctxMenu.classList.contains('hidden') || !els.gCtxMenu.classList.contains('hidden')) { closeAllContextMenus(); return; }
+      if (!els.ctxMenu.classList.contains('hidden') || !els.gCtxMenu.classList.contains('hidden') || !els.sCtxMenu.classList.contains('hidden')) { closeAllContextMenus(); return; }
       if (!els.inviteModal.classList.contains('hidden')) { closeInviteModal(); return; }
       if (!els.groupModal.classList.contains('hidden')) { closeGroupModal(); return; }
       if (!els.modal.classList.contains('hidden')) { closeSettingsModal(); return; }
@@ -3652,6 +4377,85 @@ function bindEvents() {
       }
     }
   });
+
+  // Mouse button keybind recording + in-app triggers + prevent browser Back/Forward on bound Mouse4/Mouse5
+  let suppressNextContextMenu = false;
+  window.addEventListener('mousedown', (e) => {
+    const code = mouseButtonToCode(e.button);
+    if (state.recordingPttKey) {
+      if (!code || (code === 'MouseLeft' && !e.ctrlKey && !e.altKey && !e.shiftKey)) {
+        if (e.target !== els.btnRecPtt) {
+          state.recordingPttKey = false;
+          syncSettingsUI();
+          syncGlobalShortcutsToDesktop();
+        }
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (code === 'MouseRight') suppressNextContextMenu = true;
+      const label = formatMouseCode(code);
+      state.recordingPttKey = false;
+      applySetting({ pttKey: code, pttKeyLabel: label }).then(() => {
+        syncGlobalShortcutsToDesktop();
+        audioEngine.playSound('click');
+        showToast(`Bas-Konuş tuşu atandı: ${label}`, 'success');
+      });
+      return;
+    }
+
+    if (state.recordingKeybindAction) {
+      const kb = mouseEventToKeybind(e);
+      if (!kb) {
+        if (!e.target?.closest?.('.kb-btn[data-kb]')) {
+          state.recordingKeybindAction = null;
+          renderKeybindsUI();
+          syncGlobalShortcutsToDesktop();
+        }
+        return;
+      }
+      e.preventDefault();
+      e.stopPropagation();
+      if (kb.code === 'MouseRight') suppressNextContextMenu = true;
+      const act = state.recordingKeybindAction;
+      state.recordingKeybindAction = null;
+      const nextKbs = { ...(audioEngine.settings.keybinds || {}), [act]: kb };
+      applySetting({ keybinds: nextKbs }).then(() => {
+        syncGlobalShortcutsToDesktop();
+        audioEngine.playSound('click');
+        showToast(`Kısayol atandı: ${kb.label}`, 'success');
+      });
+      return;
+    }
+
+    if (code && (code === 'Mouse4' || code === 'Mouse5') && isMouseCodeBound(code)) {
+      e.preventDefault();
+    }
+    if (!state.connectedServer || isTauri) return;
+    const kbs = audioEngine.settings.keybinds || {};
+    for (const [act, kb] of Object.entries(kbs)) {
+      if (keybindMatchesMouseEvent(kb, e)) {
+        e.preventDefault();
+        if (kb.code === 'MouseRight') suppressNextContextMenu = true;
+        runShortcutAction(act);
+        return;
+      }
+    }
+  }, true);
+
+  window.addEventListener('auxclick', (e) => {
+    const code = mouseButtonToCode(e.button);
+    if (state.recordingPttKey || state.recordingKeybindAction || (code && isMouseCodeBound(code))) {
+      e.preventDefault();
+    }
+  }, true);
+
+  window.addEventListener('contextmenu', (e) => {
+    if (suppressNextContextMenu || state.recordingPttKey || state.recordingKeybindAction) {
+      suppressNextContextMenu = false;
+      e.preventDefault();
+    }
+  }, true);
 
   els.closeSet.addEventListener('click', closeSettingsModal);
   els.doneSet.addEventListener('click', closeSettingsModal);
@@ -3673,10 +4477,17 @@ function bindEvents() {
     els.btnMicTest.classList.toggle('btn-secondary', !next);
   });
   els.setNsMode.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => applySetting({ noiseSuppressionMode: b.dataset.value })));
-  els.setInMode.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => applySetting({ inputMode: b.dataset.value })));
+  els.setInMode.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => {
+    applySetting({ inputMode: b.dataset.value }).then(() => syncGlobalShortcutsToDesktop());
+  }));
   els.setVadAuto.addEventListener('change', () => applySetting({ vadAuto: els.setVadAuto.checked }));
   els.setVadThr.addEventListener('input', () => applySetting({ vadThresholdDb: Number(els.setVadThr.value) }));
-  els.btnRecPtt.addEventListener('click', () => { state.recordingPttKey = true; els.btnRecPtt.textContent = 'Tuşa bas...'; });
+  els.btnRecPtt.addEventListener('click', () => {
+    state.recordingPttKey = true;
+    state.recordingKeybindAction = null;
+    els.btnRecPtt.textContent = 'Tuş veya mouse...';
+    if (isTauri) tauriInvoke('set_global_ptt', { code: null }).catch(() => {});
+  });
   els.setPttRel.addEventListener('input', () => applySetting({ pttReleaseMs: Number(els.setPttRel.value) }));
   els.setEcho.addEventListener('change', () => applySetting({ echoCancellation: els.setEcho.checked }));
   els.setAgc.addEventListener('change', () => applySetting({ autoGainControl: els.setAgc.checked }));
@@ -3761,6 +4572,7 @@ function bindEvents() {
     }
   });
   window.addEventListener('beforeunload', () => {
+    savePcBackupNow();
     state.connectedServer = false;
     if (ws) {
       ws.onclose = null;
@@ -3774,6 +4586,7 @@ function bindEvents() {
   updateControlsUI();
   bindEvents();
   await initDesktop();
+  const initialBk = await initPcBackupFromDisk();
 
   // Web tarayıcısından /davet/KOD ile açıldıysa davet kodunu yakala
   if (!isTauri) {
@@ -3788,6 +4601,11 @@ function bindEvents() {
   const storedSession = await loadSecureSession();
   if (storedSession) {
     state.session = storedSession;
+    // En son girdiğin sunucuyu yerel yedekten ön-yükle (bulut sunucusu yeniden başlamış olsa bile!)
+    if (initialBk?.lastServerId && !state.groupId) {
+      state.groupId = initialBk.lastServerId;
+      state.activeTextChannelId = initialBk.lastTextChannelId || null;
+    }
     syncProfileUI(false);
     showScreen('reconnecting', 'Bağlanılıyor...', 'Oturumun doğrulanıyor...');
     await connectWithSession();

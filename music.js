@@ -153,7 +153,7 @@ function extractYouTubeVideoId(raw) {
   return null;
 }
 
-function extractYouTubePlaylistId(raw) {
+function extractYouTubePlaylistInfo(raw) {
   if (!raw || typeof raw !== 'string') return null;
   const trimmed = raw.trim();
   if (!/^https?:\/\//i.test(trimmed)) return null;
@@ -161,10 +161,64 @@ function extractYouTubePlaylistId(raw) {
   try { u = new URL(trimmed); } catch { return null; }
   const host = u.hostname.toLowerCase().replace(/^www\./, '').replace(/^m\./, '');
   if (host !== 'youtube.com' && host !== 'music.youtube.com' && host !== 'youtu.be') return null;
+  const isYtm = host === 'music.youtube.com';
+
+  // YouTube Music browse album/playlist URLs: https://music.youtube.com/browse/MPREb_... or /browse/VLPL...
+  const browseMatch = u.pathname.match(/^\/browse\/([a-zA-Z0-9_-]{8,80})/i);
+  if (browseMatch) {
+    const bid = browseMatch[1];
+    if (/^(VL|MPREb_|OLAK5uy_|RDCLAK5uy_|PL)/i.test(bid)) {
+      return {
+        listId: bid.startsWith('VL') ? bid.slice(2) : bid,
+        browseId: /^(VL|MPREb_)/i.test(bid) ? bid : `VL${bid}`,
+        isYtm,
+      };
+    }
+  }
+
   const list = u.searchParams.get('list');
-  if (!list || !/^[a-zA-Z0-9_-]{10,64}$/.test(list)) return null;
-  // Auto-generated RD mixes only work with a seed video; real playlists start with PL, OLAK5uy_, UU, LL, FL, etc.
-  if (u.pathname === '/playlist' || /^(PL|OLAK5uy_|UU|LL|FL|EL)/i.test(list)) return list;
+  if (!list || !/^[a-zA-Z0-9_-]{2,80}$/.test(list)) return null;
+  // Support standard YT playlists, YTM curated playlists (RDCLAK5uy_, RDAMPL, RDAMVM), albums (OLAK5uy_), and Liked Music (LM)
+  if (
+    u.pathname === '/playlist' ||
+    /^(PL|OLAK5uy_|RDCLAK5uy_|RDAMPL|RDAMVM|UU|LL|FL|EL|LM)/i.test(list)
+  ) {
+    return { listId: list, browseId: `VL${list}`, isYtm };
+  }
+  return null;
+}
+
+function extractYouTubePlaylistId(raw) {
+  return extractYouTubePlaylistInfo(raw)?.listId || null;
+}
+
+function parseSpotifyInput(raw) {
+  if (!raw || typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  // spotify:playlist:ID / spotify:album:ID / spotify:track:ID
+  const uriMatch = trimmed.match(/^spotify:(track|album|playlist):([a-zA-Z0-9]{15,30})$/i);
+  if (uriMatch) {
+    return { kind: uriMatch[1].toLowerCase(), id: uriMatch[2], isShortLink: false, url: `https://open.spotify.com/${uriMatch[1].toLowerCase()}/${uriMatch[2]}` };
+  }
+  if (!/^https?:\/\//i.test(trimmed)) return null;
+  let u;
+  try { u = new URL(trimmed); } catch { return null; }
+  const host = u.hostname.toLowerCase().replace(/^www\./, '');
+  if (host === 'spotify.link' || host === 'spoti.fi') {
+    return { kind: 'short', id: '', isShortLink: true, url: u.toString() };
+  }
+  if (host !== 'open.spotify.com' && host !== 'play.spotify.com') return null;
+  const parts = u.pathname.split('/').filter(Boolean);
+  // Strip optional locale segment like intl-tr, or embed/user/<name>
+  let idx = 0;
+  if (parts[idx] && /^intl-[a-z-]+$/i.test(parts[idx])) idx++;
+  if (parts[idx] && parts[idx].toLowerCase() === 'embed') idx++;
+  if (parts[idx] && parts[idx].toLowerCase() === 'user' && parts[idx + 2]) idx += 2;
+  const kind = (parts[idx] || '').toLowerCase();
+  const id = (parts[idx + 1] || '').split('?')[0];
+  if (['track', 'album', 'playlist'].includes(kind) && /^[a-zA-Z0-9]{15,30}$/.test(id)) {
+    return { kind, id, isShortLink: false, url: `https://open.spotify.com/${kind}/${id}` };
+  }
   return null;
 }
 
@@ -556,9 +610,12 @@ function createMusicService(options = {}) {
     };
   }
 
-  async function resolveYouTubePlaylist(playlistId) {
+  async function resolveYouTubePlaylist(playlistId, opts = {}) {
+    const isYtm = Boolean(opts.isYtm);
+    const browseId = opts.browseId || (playlistId.startsWith('VL') || playlistId.startsWith('MPREb_') ? playlistId : `VL${playlistId}`);
+    const providerLabel = isYtm ? 'YouTube Music' : 'YouTube';
     const apiKey = getApiKey();
-    if (apiKey) {
+    if (apiKey && !browseId.startsWith('MPREb_') && !/^RD/i.test(playlistId)) {
       try {
         const params = new URLSearchParams({
           part: 'snippet,contentDetails',
@@ -575,10 +632,11 @@ function createMusicService(options = {}) {
           if (sn.title === 'Private video' || sn.title === 'Deleted video') continue;
           tracks.push({
             source: 'youtube',
+            providerLabel,
             videoId: vid,
             url: `https://www.youtube.com/watch?v=${vid}`,
             title: sn.title || 'YouTube Videosu',
-            channel: sn.videoOwnerChannelTitle || sn.channelTitle || 'YouTube',
+            channel: sn.videoOwnerChannelTitle || sn.channelTitle || providerLabel,
             thumbnail: sn.thumbnails?.medium?.url || `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
             durationSec: 0,
             viewCount: 0,
@@ -586,79 +644,272 @@ function createMusicService(options = {}) {
             embeddable: true,
           });
         }
-        if (tracks.length > 0) return { ok: true, title: 'YouTube Playlist', tracks };
+        if (tracks.length > 0) return { ok: true, title: isYtm ? 'YouTube Music Playlist' : 'YouTube Playlist', tracks };
       } catch {}
     }
 
-    // Zero-key InnerTube browse API (supports both 2026 lockupViewModel and playlistVideoRenderer)
-    try {
-      const res = await fetchImpl('https://www.youtube.com/youtubei/v1/browse?prettyPrint=false', {
+    function extractTextRuns(obj) {
+      if (!obj) return '';
+      if (typeof obj === 'string') return obj;
+      if (typeof obj.simpleText === 'string') return obj.simpleText;
+      if (typeof obj.content === 'string') return obj.content;
+      if (Array.isArray(obj.runs)) return obj.runs.map((r) => r?.text || '').join('');
+      return '';
+    }
+
+    async function fetchInnerTubeBrowse(useYtmClient) {
+      const endpoint = useYtmClient
+        ? 'https://music.youtube.com/youtubei/v1/browse?prettyPrint=false'
+        : 'https://www.youtube.com/youtubei/v1/browse?prettyPrint=false';
+      const client = useYtmClient
+        ? { clientName: 'WEB_REMIX', clientVersion: '1.20250101.01.00', hl: 'en', gl: 'TR' }
+        : { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'TR' };
+      const headers = {
+        'Content-Type': 'application/json',
+        'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      };
+      if (useYtmClient) {
+        headers.Origin = 'https://music.youtube.com';
+        headers.Referer = 'https://music.youtube.com/';
+      }
+      const res = await fetchImpl(endpoint, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
-        body: JSON.stringify({
-          context: { client: { clientName: 'WEB', clientVersion: '2.20250101.00.00', hl: 'en', gl: 'TR' } },
-          browseId: `VL${playlistId}`,
-        }),
+        headers,
+        body: JSON.stringify({ context: { client }, browseId }),
       });
-      if (!res.ok) return { ok: false, error: 'Playlist okunamadı (gizli veya geçersiz olabilir).' };
-      const data = await res.json();
-      const plTitle = data?.metadata?.playlistMetadataRenderer?.title || 'YouTube Playlist';
+      if (!res.ok) return null;
+      const data = await res.json().catch(() => null);
+      if (!data) return null;
+
+      const plTitle =
+        extractTextRuns(data?.metadata?.playlistMetadataRenderer?.title) ||
+        extractTextRuns(data?.header?.musicResponsiveHeaderRenderer?.title) ||
+        extractTextRuns(data?.header?.musicDetailHeaderRenderer?.title) ||
+        extractTextRuns(data?.header?.musicEditablePlaylistDetailHeaderRenderer?.header?.musicDetailHeaderRenderer?.title) ||
+        (isYtm ? 'YouTube Music Playlist' : 'YouTube Playlist');
+
       const tracks = [];
       const seen = new Set();
+
+      function pushTrack(vid, title, channel, durationSec = 0) {
+        if (!vid || !/^[a-zA-Z0-9_-]{11}$/.test(vid) || seen.has(vid)) return;
+        seen.add(vid);
+        tracks.push({
+          source: 'youtube',
+          providerLabel,
+          videoId: vid,
+          url: `https://www.youtube.com/watch?v=${vid}`,
+          title: (title || 'YouTube Videosu').trim(),
+          channel: (channel || providerLabel).trim(),
+          thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
+          durationSec: Number(durationSec) || 0,
+          viewCount: 0,
+          isLive: false,
+          embeddable: true,
+        });
+      }
+
       function walk(o) {
         if (!o || typeof o !== 'object' || tracks.length >= MAX_QUEUE_LEN) return;
+        // YouTube Music responsive track row
+        if (o.musicResponsiveListItemRenderer) {
+          const r = o.musicResponsiveListItemRenderer;
+          const vid =
+            r.playlistItemData?.videoId ||
+            r.overlay?.musicItemThumbnailOverlayRenderer?.content?.musicPlayButtonRenderer?.playNavigationEndpoint?.watchEndpoint?.videoId ||
+            r.navigationEndpoint?.watchEndpoint?.videoId ||
+            r.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs?.[0]?.navigationEndpoint?.watchEndpoint?.videoId;
+          if (vid && /^[a-zA-Z0-9_-]{11}$/.test(vid)) {
+            const title = extractTextRuns(r.flexColumns?.[0]?.musicResponsiveListItemFlexColumnRenderer?.text);
+            const subRuns = r.flexColumns?.[1]?.musicResponsiveListItemFlexColumnRenderer?.text?.runs || [];
+            const channel = subRuns.find((x) => x.text && x.text.trim() && x.text.trim() !== '•')?.text || providerLabel;
+            const durText = extractTextRuns(r.fixedColumns?.[0]?.musicResponsiveListItemFixedColumnRenderer?.text);
+            pushTrack(vid, title, channel, parseColonDurationSec(durText));
+          }
+          return;
+        }
         if (o.lockupViewModel && /^[a-zA-Z0-9_-]{11}$/.test(o.lockupViewModel.contentId || '')) {
           const lv = o.lockupViewModel;
-          const vid = lv.contentId;
-          if (!seen.has(vid)) {
-            seen.add(vid);
-            const meta = lv.metadata?.lockupMetadataViewModel || {};
-            const title = meta.title?.content || 'YouTube Videosu';
-            const rows = meta.metadata?.contentMetadataViewModel?.metadataRows || [];
-            const channel = rows?.[0]?.metadataParts?.[0]?.text?.content || 'YouTube';
-            tracks.push({
-              source: 'youtube',
-              videoId: vid,
-              url: `https://www.youtube.com/watch?v=${vid}`,
-              title,
-              channel,
-              thumbnail: `https://i.ytimg.com/vi/${vid}/mqdefault.jpg`,
-              durationSec: 0,
-              viewCount: 0,
-              isLive: false,
-              embeddable: true,
-            });
-          }
+          const meta = lv.metadata?.lockupMetadataViewModel || {};
+          const title = meta.title?.content || 'YouTube Videosu';
+          const rows = meta.metadata?.contentMetadataViewModel?.metadataRows || [];
+          const channel = rows?.[0]?.metadataParts?.[0]?.text?.content || providerLabel;
+          pushTrack(lv.contentId, title, channel, 0);
           return;
         }
         if (o.playlistVideoRenderer && /^[a-zA-Z0-9_-]{11}$/.test(o.playlistVideoRenderer.videoId || '')) {
           const v = o.playlistVideoRenderer;
-          if (v.isPlayable !== false && !seen.has(v.videoId)) {
-            seen.add(v.videoId);
-            tracks.push({
-              source: 'youtube',
-              videoId: v.videoId,
-              url: `https://www.youtube.com/watch?v=${v.videoId}`,
-              title: (v.title?.runs || []).map((x) => x.text).join('') || v.title?.simpleText || 'YouTube Videosu',
-              channel: v.shortBylineText?.runs?.[0]?.text || 'YouTube',
-              thumbnail: `https://i.ytimg.com/vi/${v.videoId}/mqdefault.jpg`,
-              durationSec: Number(v.lengthSeconds || 0),
-              viewCount: 0,
-              isLive: false,
-              embeddable: true,
-            });
+          if (v.isPlayable !== false) {
+            pushTrack(
+              v.videoId,
+              extractTextRuns(v.title),
+              extractTextRuns(v.shortBylineText) || providerLabel,
+              Number(v.lengthSeconds || 0)
+            );
           }
+          return;
+        }
+        if (o.playlistPanelVideoRenderer && /^[a-zA-Z0-9_-]{11}$/.test(o.playlistPanelVideoRenderer.videoId || '')) {
+          const v = o.playlistPanelVideoRenderer;
+          pushTrack(
+            v.videoId,
+            extractTextRuns(v.title),
+            extractTextRuns(v.shortBylineText) || extractTextRuns(v.longBylineText) || providerLabel,
+            parseColonDurationSec(extractTextRuns(v.lengthText))
+          );
           return;
         }
         if (Array.isArray(o)) for (const x of o) walk(x);
         else for (const x of Object.values(o)) walk(x);
       }
+
       walk(data);
-      if (tracks.length === 0) return { ok: false, error: 'Playlist boş veya gizli görünüyor.' };
-      return { ok: true, title: plTitle, tracks };
+      return tracks.length > 0 ? { ok: true, title: plTitle, tracks } : null;
+    }
+
+    try {
+      const preferYtm = isYtm || browseId.startsWith('MPREb_') || /^(RDCLAK5uy_|OLAK5uy_)/i.test(playlistId);
+      const first = await fetchInnerTubeBrowse(preferYtm);
+      if (first) return first;
+      const second = await fetchInnerTubeBrowse(!preferYtm);
+      if (second) return second;
+      return { ok: false, error: 'Playlist boş, gizli veya okunamadı.' };
     } catch {
       return { ok: false, error: 'Playlist şu an yüklenemedi.' };
     }
+  }
+
+  async function resolveSearchQueryInternal(rawQuery) {
+    const query = String(rawQuery || '').trim().slice(0, 140);
+    if (!query) return null;
+    const normQuery = normalizeTr(query);
+    if (normQuery) {
+      const cached = getCachedSearch(normQuery);
+      if (cached && cached.length > 0) return cached;
+    }
+    try {
+      const webItems = await searchYouTubeWeb(query);
+      const ranked = rankAndFilterVideos(query, webItems);
+      if (ranked.length > 0) {
+        if (normQuery) setCachedSearch(normQuery, ranked);
+        return ranked;
+      }
+      if (webItems.length > 0) {
+        if (normQuery) setCachedSearch(normQuery, webItems);
+        return webItems;
+      }
+    } catch {}
+    return null;
+  }
+
+  async function resolveSpotifyLink(spInfo) {
+    let info = spInfo;
+    if (info.isShortLink) {
+      try {
+        const redir = await fetchImpl(info.url, {
+          redirect: 'follow',
+          headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36' },
+        });
+        const resolved = parseSpotifyInput(redir.url);
+        if (!resolved || resolved.isShortLink) {
+          return { ok: false, error: 'Kısa Spotify bağlantısı çözümlenemedi.' };
+        }
+        info = resolved;
+      } catch {
+        return { ok: false, error: 'Spotify bağlantısına ulaşılamadı.' };
+      }
+    }
+
+    const headers = {
+      'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Accept-Language': 'tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7',
+    };
+
+    try {
+      const embedUrl = `https://open.spotify.com/embed/${info.kind}/${info.id}`;
+      const res = await fetchImpl(embedUrl, { headers });
+      if (res.ok) {
+        const html = await res.text();
+        const m = html.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/i);
+        if (m) {
+          const nextData = JSON.parse(m[1]);
+          const entity = nextData?.props?.pageProps?.state?.data?.entity;
+          if (entity) {
+            const title = String(entity.name || entity.title || 'Spotify').trim();
+            const cover =
+              entity.coverArt?.sources?.[0]?.url ||
+              entity.visualIdentity?.image?.[0]?.url ||
+              '';
+
+            if (info.kind === 'track') {
+              const artists = Array.isArray(entity.artists)
+                ? entity.artists.map((a) => a?.name).filter(Boolean).join(', ')
+                : String(entity.subtitle || '').trim();
+              const durSec = Math.round(Number(entity.duration || 0) / 1000);
+              return {
+                ok: true,
+                kind: 'track',
+                title,
+                items: [{
+                  title,
+                  artist: artists,
+                  durationSec: durSec,
+                  thumbnail: cover,
+                  query: artists ? `${artists} - ${title}` : title,
+                }],
+              };
+            }
+
+            const rawList = Array.isArray(entity.trackList) ? entity.trackList : [];
+            const items = [];
+            for (const tr of rawList) {
+              if (!tr || !tr.title) continue;
+              const tTitle = String(tr.title).trim();
+              const tArtist = String(tr.subtitle || '').replace(/\u00a0/g, ' ').trim();
+              const durSec = Math.round(Number(tr.duration || 0) / 1000);
+              items.push({
+                title: tTitle,
+                artist: tArtist,
+                durationSec: durSec,
+                thumbnail: cover,
+                query: tArtist ? `${tArtist} - ${tTitle}` : tTitle,
+              });
+              if (items.length >= MAX_QUEUE_LEN) break;
+            }
+            if (items.length > 0) {
+              return { ok: true, kind: info.kind, title, items };
+            }
+          }
+        }
+      }
+    } catch {}
+
+    // Fallback for single tracks via Spotify oEmbed
+    if (info.kind === 'track') {
+      try {
+        const oeRes = await fetchImpl(`https://open.spotify.com/oembed?url=${encodeURIComponent(info.url)}`, { headers });
+        if (oeRes.ok) {
+          const oe = await oeRes.json();
+          const tTitle = String(oe.title || '').trim();
+          if (tTitle) {
+            return {
+              ok: true,
+              kind: 'track',
+              title: tTitle,
+              items: [{
+                title: tTitle,
+                artist: '',
+                durationSec: 0,
+                thumbnail: oe.thumbnail_url || '',
+                query: tTitle,
+              }],
+            };
+          }
+        }
+      } catch {}
+    }
+
+    return { ok: false, error: 'Spotify içeriği okunamadı (liste gizli veya geçersiz olabilir).' };
   }
 
   // ---- PER-VOICE-ROOM STATE MANAGER ----
@@ -714,6 +965,7 @@ function createMusicService(options = {}) {
     return {
       instanceId: t.instanceId,
       source: t.source,
+      providerLabel: t.providerLabel || null,
       videoId: t.videoId || null,
       url: t.url,
       title: t.title,
@@ -760,6 +1012,40 @@ function createMusicService(options = {}) {
     }, remMs);
   }
 
+  async function hydratePendingTrack(track) {
+    if (!track || track.videoId || !track.pendingSearchQuery) return Boolean(track && track.videoId);
+    if (track._resolvingPromise) return track._resolvingPromise;
+    track._resolvingPromise = (async () => {
+      const items = await resolveSearchQueryInternal(track.pendingSearchQuery);
+      if (!items || items.length === 0) return false;
+      const chosen = items[0];
+      track.videoId = chosen.videoId;
+      track.url = chosen.url;
+      track.durationSec = chosen.durationSec || track.durationSec || 0;
+      track.viewCount = chosen.viewCount || 0;
+      track.thumbnail = chosen.thumbnail || track.thumbnail || '';
+      track.candidates = items.slice(0, 6).map((c) => ({ ...c, providerLabel: track.providerLabel || 'Spotify' }));
+      track.candidateIndex = 0;
+      track.pendingSearchQuery = null;
+      return true;
+    })().finally(() => {
+      track._resolvingPromise = null;
+    });
+    return track._resolvingPromise;
+  }
+
+  function preResolveUpcomingQueue(r) {
+    if (!r || !Array.isArray(r.queue)) return;
+    let count = 0;
+    for (const item of r.queue) {
+      if (item && !item.videoId && item.pendingSearchQuery) {
+        hydratePendingTrack(item).catch(() => {});
+        count++;
+        if (count >= 2) break;
+      }
+    }
+  }
+
   function startTrackNow(r, track, onBroadcast) {
     clearEndTimer(r);
     r.current = {
@@ -771,20 +1057,39 @@ function createMusicService(options = {}) {
     r.pausedAtSec = 0;
     scheduleTrackEnd(r, onBroadcast);
     onBroadcast(r);
+    preResolveUpcomingQueue(r);
   }
 
   function advanceToNext(r, onBroadcast) {
     clearEndTimer(r);
-    if (r.queue.length > 0) {
+    if (r._advancing) return;
+    while (r.queue.length > 0) {
       const next = r.queue.shift();
+      if (next.pendingSearchQuery && !next.videoId) {
+        r._advancing = true;
+        hydratePendingTrack(next)
+          .then((ok) => {
+            r._advancing = false;
+            if (ok && next.videoId) {
+              startTrackNow(r, next, onBroadcast);
+            } else {
+              advanceToNext(r, onBroadcast);
+            }
+          })
+          .catch(() => {
+            r._advancing = false;
+            advanceToNext(r, onBroadcast);
+          });
+        return;
+      }
       startTrackNow(r, next, onBroadcast);
-    } else {
-      r.current = null;
-      r.status = 'idle';
-      r.startedAt = 0;
-      r.pausedAtSec = 0;
-      onBroadcast(r);
+      return;
     }
+    r.current = null;
+    r.status = 'idle';
+    r.startedAt = 0;
+    r.pausedAtSec = 0;
+    onBroadcast(r);
   }
 
   function enqueueOrPlay(serverId, channelId, track, onBroadcast) {
@@ -804,14 +1109,113 @@ function createMusicService(options = {}) {
 
   async function handlePlayInput(serverId, channelId, rawInput, userId, requesterName, onBroadcast) {
     const input = String(rawInput || '').trim();
-    if (!input) return { ok: false, error: 'Şarkı adı veya link yaz: /çal <şarkı veya link>' };
+    if (!input) return { ok: false, error: 'Şarkı adı veya link yaz: /play <şarkı veya link>' };
 
-    // 0) YouTube Playlist linki mi? (Tüm şarkıları sıraya diz!)
-    const plId = extractYouTubePlaylistId(input);
-    if (plId) {
+    // 0a) Spotify track / album / playlist linki mi?
+    const spInfo = parseSpotifyInput(input);
+    if (spInfo) {
+      if (!spInfo.url.startsWith('spotify:')) {
+        const vCheck = validateExternalHttpUrl(spInfo.url);
+        if (!vCheck.ok) return vCheck;
+      }
+      const spRes = await resolveSpotifyLink(spInfo);
+      if (!spRes.ok) return spRes;
+
+      if (spRes.items.length === 1 && spRes.kind === 'track') {
+        const one = spRes.items[0];
+        const ytItems = await resolveSearchQueryInternal(one.query);
+        if (!ytItems || ytItems.length === 0) {
+          return { ok: false, error: `"${one.query}" YouTube üzerinde bulunamadı.` };
+        }
+        const chosen = ytItems[0];
+        const track = {
+          ...chosen,
+          providerLabel: 'Spotify',
+          title: one.artist ? `${one.artist} - ${one.title}` : (one.title || chosen.title),
+          channel: one.artist || chosen.channel,
+          requestedBy: requesterName,
+          candidates: ytItems.slice(0, 8).map((c) => ({ ...c, providerLabel: 'Spotify' })),
+          candidateIndex: 0,
+        };
+        const q = enqueueOrPlay(serverId, channelId, track, onBroadcast);
+        if (q.error) return { ok: false, error: q.error };
+        return { ok: true, queued: q.queued, track: serializeTrack(track) };
+      }
+
+      // Spotify Playlist / Album: ilk parçayı hemen çözüp başlat, kalanları sıraya diz + arka planda ön-çözümle!
+      const r = getOrCreateRoom(serverId, channelId);
+      clearEmptyTimer(r);
+      let added = 0;
+      let startedFirst = false;
+
+      for (let idx = 0; idx < spRes.items.length; idx++) {
+        const spItem = spRes.items[idx];
+        const displayTitle = spItem.artist ? `${spItem.artist} - ${spItem.title}` : spItem.title;
+        if (!r.current || r.status === 'idle') {
+          const ytItems = await resolveSearchQueryInternal(spItem.query);
+          if (!ytItems || ytItems.length === 0) continue;
+          const chosen = ytItems[0];
+          r.current = {
+            ...chosen,
+            providerLabel: 'Spotify',
+            title: displayTitle || chosen.title,
+            channel: spItem.artist || chosen.channel,
+            requestedBy: requesterName,
+            candidates: ytItems.slice(0, 6).map((c) => ({ ...c, providerLabel: 'Spotify' })),
+            candidateIndex: 0,
+            instanceId: crypto.randomBytes(6).toString('hex'),
+          };
+          r.status = 'playing';
+          r.startedAt = Date.now();
+          r.pausedAtSec = 0;
+          scheduleTrackEnd(r, onBroadcast);
+          startedFirst = true;
+          added++;
+        } else if (r.queue.length < MAX_QUEUE_LEN) {
+          r.queue.push({
+            source: 'youtube',
+            providerLabel: 'Spotify',
+            videoId: null,
+            url: spInfo.url,
+            title: displayTitle,
+            channel: spItem.artist || 'Spotify',
+            thumbnail: spItem.thumbnail || '',
+            durationSec: spItem.durationSec || 0,
+            viewCount: 0,
+            isLive: false,
+            embeddable: true,
+            requestedBy: requesterName,
+            pendingSearchQuery: spItem.query,
+            candidates: [],
+            candidateIndex: 0,
+            instanceId: crypto.randomBytes(6).toString('hex'),
+          });
+          added++;
+        } else {
+          break;
+        }
+      }
+      if (added === 0) {
+        return { ok: false, error: 'Spotify listesindeki parçalar YouTube üzerinde eşleştirilemedi.' };
+      }
+      onBroadcast(r);
+      preResolveUpcomingQueue(r);
+      return {
+        ok: true,
+        isPlaylist: true,
+        playlistTitle: `Spotify: ${spRes.title}`,
+        addedCount: added,
+        queued: !startedFirst,
+        track: serializeTrack(r.current),
+      };
+    }
+
+    // 0b) YouTube / YouTube Music Playlist linki mi? (Tüm şarkıları sıraya diz!)
+    const plInfo = extractYouTubePlaylistInfo(input);
+    if (plInfo) {
       const vCheck = validateExternalHttpUrl(input);
       if (!vCheck.ok) return vCheck;
-      const plRes = await resolveYouTubePlaylist(plId);
+      const plRes = await resolveYouTubePlaylist(plInfo.listId, plInfo);
       if (!plRes.ok) return plRes;
       const r = getOrCreateRoom(serverId, channelId);
       clearEmptyTimer(r);
@@ -838,14 +1242,21 @@ function createMusicService(options = {}) {
       return { ok: true, isPlaylist: true, playlistTitle: plRes.title, addedCount: added, queued: !startedFirst, track: serializeTrack(r.current) };
     }
 
-    // 1) YouTube linki mi? (search.list ÇAĞIRMA!)
+    // 1) YouTube / YouTube Music tek parça linki mi? (search.list ÇAĞIRMA!)
     const ytId = extractYouTubeVideoId(input);
     if (ytId) {
       const vCheck = validateExternalHttpUrl(input);
       if (!vCheck.ok) return vCheck;
       const res = await resolveYouTubeLink(ytId);
       if (!res.ok) return res;
-      const track = { ...res.track, requestedBy: requesterName, candidates: [res.track], candidateIndex: 0 };
+      const isYtmTrack = /music\.youtube\.com/i.test(input);
+      const track = {
+        ...res.track,
+        providerLabel: isYtmTrack ? 'YouTube Music' : 'YouTube',
+        requestedBy: requesterName,
+        candidates: [res.track],
+        candidateIndex: 0,
+      };
       const q = enqueueOrPlay(serverId, channelId, track, onBroadcast);
       if (q.error) return { ok: false, error: q.error };
       return { ok: true, queued: q.queued, track: serializeTrack(track) };
@@ -1172,6 +1583,8 @@ module.exports = {
   validateExternalHttpUrl,
   extractYouTubeVideoId,
   extractYouTubePlaylistId,
+  extractYouTubePlaylistInfo,
+  parseSpotifyInput,
   parseIsoDurationSec,
   rankAndFilterVideos,
   findRadioPreset,

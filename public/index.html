@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ÇakmaDC</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg?v=13" />
-  <link rel="stylesheet" href="/css/style.css?v=13" />
+  <link rel="stylesheet" href="/css/style.css?v=17" />
 </head>
 <body>
   <div id="desktop-titlebar" class="desktop-titlebar hidden" data-tauri-drag-region>
@@ -48,6 +48,27 @@
     <button type="button" id="gctx-icon-btn" class="ctx-action-btn">Sunucu İkonunu Değiştir</button>
     <button type="button" id="gctx-remove-btn" class="ctx-action-btn danger">Sunucuyu Sil</button>
     <input id="gctx-icon-input" type="file" accept="image/*" hidden />
+  </div>
+
+  <div id="stream-ctx-menu" class="ctx-menu hidden" role="menu">
+    <div class="ctx-head">
+      <span class="stream-live-pill"><i class="live-dot"></i>YAYIN</span>
+      <span id="sctx-title" class="ctx-name">Ekran Yayını</span>
+    </div>
+    <div class="ctx-vol-wrap">
+      <div class="label-between">
+        <span>Yayın Sesi</span>
+        <span id="sctx-vol-val" class="val-chip">100%</span>
+      </div>
+      <input id="sctx-vol-slider" type="range" min="0" max="200" step="1" value="100" />
+      <div class="ctx-quick-btns">
+        <button type="button" id="sctx-mute-btn" class="btn btn-ghost btn-xs">Yayını Sustur</button>
+        <button type="button" id="sctx-reset-btn" class="btn btn-ghost btn-xs">%100</button>
+        <button type="button" id="sctx-boost-btn" class="btn btn-ghost btn-xs">%150</button>
+      </div>
+    </div>
+    <button type="button" id="sctx-fullscreen-btn" class="ctx-action-btn">Tam Ekran</button>
+    <button type="button" id="sctx-leave-btn" class="ctx-action-btn danger">Yayından Çık</button>
   </div>
 
   <div id="app-shell" class="app-shell">
@@ -220,6 +241,7 @@
               <span class="stream-live-pill"><i class="live-dot"></i>CANLI</span>
               <span id="stream-title" class="stream-title">Yayın</span>
               <span id="stream-mode-badge" class="stream-mode-badge">HD</span>
+              <button type="button" id="stream-audio-pill" class="stream-audio-pill hidden" title="Yayın sesini ayarlamak için tıkla veya yayına sağ tıkla">🔊 %100</button>
             </div>
             <div class="stream-actions">
               <button type="button" id="stream-chat-toggle-btn" class="mini-pill-btn">Sohbeti Göster</button>
@@ -530,7 +552,7 @@
               <div class="toggle-row">
                 <div>
                   <strong>Bas-Konuş Tuşu</strong>
-                  <p class="muted-small">Konuşmak için basılı tutacağın tuş.</p>
+                  <p class="muted-small">Konuşmak için basılı tutacağın klavye veya mouse tuşu (örn. V, Mouse 4, Mouse 5).</p>
                 </div>
                 <button type="button" id="btn-record-ptt" class="btn btn-secondary btn-sm">Tuş: V</button>
               </div>
@@ -579,7 +601,7 @@
           </div>
 
           <div id="tab-keybinds" class="tab-panel">
-            <p class="helper-text">Tuşa tıklayıp istediğin kısayola bas (ör. <strong>F9</strong>, <strong>Alt + M</strong> veya <strong>Ctrl + Shift + M</strong>). Atadığın tuşlar oyun oynarken bile çalışır.</p>
+            <p class="helper-text">Tuşa tıklayıp istediğin klavye veya mouse tuşuna bas (ör. <strong>F9</strong>, <strong>Alt + M</strong>, <strong>Mouse 4</strong>, <strong>Mouse 5</strong>, <strong>Mouse Orta</strong>). Atadığın tuşlar oyun oynarken bile çalışır.</p>
             <div class="sub-card">
               <div class="kb-row">
                 <div>
@@ -770,6 +792,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=15"></script>
+  <script type="module" src="/js/app.js?v=17"></script>
 </body>
 </html>

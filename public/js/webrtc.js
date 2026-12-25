@@ -13,6 +13,8 @@ export class WebRTCMesh {
     this.peers = new Map();
 
     this.onRemoteAudio = null;
+    this.onRemoteScreenAudio = null;
+    this.onRemoteScreenAudioEnded = null;
     this.onRemoteVideo = null;
     this.onRemoteVideoEnded = null;
     this.onConnectionState = null;
@@ -104,6 +106,7 @@ export class WebRTCMesh {
       camSender: null,
       screenVideoSender: null,
       screenAudioSender: null,
+      micAudioTrackId: null,
       lastPacketsLost: 0,
       lastPacketsReceived: 0,
       lastAudioEnergy: 0,
@@ -165,7 +168,26 @@ export class WebRTCMesh {
       const { track, streams } = event;
       const stream = streams?.[0] || new MediaStream([track]);
       if (track.kind === 'audio') {
-        if (this.onRemoteAudio) this.onRemoteAudio(peerId, stream);
+        const hasVideoInStream = stream.getVideoTracks().length > 0;
+        const isSecondAudio = Boolean(entry.micAudioTrackId && entry.micAudioTrackId !== track.id);
+        const isScreenAudio = hasVideoInStream || isSecondAudio;
+        if (isScreenAudio) {
+          if (this.onRemoteScreenAudio) this.onRemoteScreenAudio(peerId, stream, track);
+          const cleanupScreenAudio = () => {
+            if (this.onRemoteScreenAudioEnded) this.onRemoteScreenAudioEnded(peerId, stream.id);
+          };
+          track.onended = cleanupScreenAudio;
+          track.onmute = () => {
+            const tid = setTimeout(() => {
+              entry.muteTimers.delete(tid);
+              if (track.readyState === 'ended') cleanupScreenAudio();
+            }, 500);
+            entry.muteTimers.add(tid);
+          };
+        } else {
+          entry.micAudioTrackId = track.id;
+          if (this.onRemoteAudio) this.onRemoteAudio(peerId, stream, track);
+        }
       } else if (track.kind === 'video') {
         if (this.onRemoteVideo) this.onRemoteVideo(peerId, stream, track);
         const cleanup = () => { if (this.onRemoteVideoEnded) this.onRemoteVideoEnded(peerId, stream.id); };

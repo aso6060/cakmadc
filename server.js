@@ -108,9 +108,8 @@ function createSeseGelServer(options = {}) {
     })
   );
 
-  // Live sockets by userId & live room presence by serverId
-  const liveUsers = new Map(); // userId -> { ws, user, serverId, textChannelId }
-  const liveRooms = new Map(); // serverId -> Map(userId -> memberObj)
+  // Live sockets by userId: tracks viewed server AND voice server independently!
+  const liveUsers = new Map(); // userId -> UserConn
 
   // In-memory sliding-window rate limiter (spam & brute-force protection)
   const rateBuckets = new Map(); // key -> number[]
@@ -137,37 +136,112 @@ function createSeseGelServer(options = {}) {
     return xf || req.socket?.remoteAddress || 'unknown';
   }
 
-  function getLiveRoom(serverId) {
-    if (!liveRooms.has(serverId)) liveRooms.set(serverId, new Map());
-    return liveRooms.get(serverId);
+  function serializeConnForServer(conn, serverId, metaOverride = null) {
+    const srv = metaOverride || store.getServer(serverId);
+    const isOwner = srv ? srv.owner_id === conn.user.id : false;
+    const inThisVoice = Boolean(conn.voiceServerId === serverId && conn.voiceChannelId);
+    return serializeMember({
+      id: conn.user.id,
+      name: conn.user.name,
+      avatar: conn.user.avatar || '',
+      roleName: isOwner ? 'Kurucu' : 'Üye',
+      isOwner,
+      channelId: inThisVoice ? conn.voiceChannelId : null,
+      muted: conn.muted,
+      deafened: conn.deafened,
+      camOn: inThisVoice ? conn.camOn : false,
+      screenOn: inThisVoice ? conn.screenOn : false,
+      speaking: inThisVoice ? conn.speaking : false,
+      camStreamId: inThisVoice ? conn.camStreamId : null,
+      screenStreamId: inThisVoice ? conn.screenStreamId : null,
+      joinedAt: conn.connectedAt,
+    });
   }
 
-  function broadcastRoom(serverId, payload, excludeId = null) {
-    const members = liveRooms.get(serverId);
-    if (!members) return;
+  function getOnlineServerMembers(serverId) {
+    const srv = store.getServer(serverId);
+    if (!srv) return [];
+    const dbMembers = store.getServerMembers(serverId);
+    const out = [];
+    for (const m of dbMembers) {
+      const conn = liveUsers.get(m.id);
+      if (!conn) continue;
+      const inThisVoice = Boolean(conn.voiceServerId === serverId && conn.voiceChannelId);
+      out.push(serializeMember({
+        id: m.id,
+        name: conn.user.name,
+        avatar: conn.user.avatar || '',
+        roleName: m.role_name,
+        isOwner: m.id === srv.owner_id,
+        channelId: inThisVoice ? conn.voiceChannelId : null,
+        muted: conn.muted,
+        deafened: conn.deafened,
+        camOn: inThisVoice ? conn.camOn : false,
+        screenOn: inThisVoice ? conn.screenOn : false,
+        speaking: inThisVoice ? conn.speaking : false,
+        camStreamId: inThisVoice ? conn.camStreamId : null,
+        screenStreamId: inThisVoice ? conn.screenStreamId : null,
+        joinedAt: m.joined_at,
+      }));
+    }
+    return out;
+  }
+
+  function getRegisteredServerMembers(serverId) {
+    const srv = store.getServer(serverId);
+    if (!srv) return [];
+    return store.getServerMembers(serverId).map((m) => {
+      const conn = liveUsers.get(m.id);
+      const inThisVoice = Boolean(conn && conn.voiceServerId === serverId && conn.voiceChannelId);
+      return {
+        id: m.id,
+        name: conn ? conn.user.name : m.name,
+        avatar: conn ? (conn.user.avatar || '') : (m.avatar || ''),
+        role: m.role_name,
+        isOwner: m.id === srv.owner_id,
+        online: Boolean(conn),
+        channelId: inThisVoice ? conn.voiceChannelId : null,
+        muted: conn ? conn.muted : false,
+        deafened: conn ? conn.deafened : false,
+        camOn: inThisVoice ? conn.camOn : false,
+        screenOn: inThisVoice ? conn.screenOn : false,
+        speaking: inThisVoice ? conn.speaking : false,
+        camStreamId: inThisVoice ? (conn.camStreamId || null) : null,
+        screenStreamId: inThisVoice ? (conn.screenStreamId || null) : null,
+        joinedAt: m.joined_at,
+        lastSeenAt: m.last_seen_at || m.joined_at,
+      };
+    });
+  }
+
+  function broadcastRoom(serverId, payload, excludeId = null, viewOnly = false) {
+    if (!serverId) return;
     const msg = JSON.stringify(payload);
-    for (const [id, m] of members.entries()) {
-      if (id !== excludeId && m.ws.readyState === 1) m.ws.send(msg);
+    for (const [id, conn] of liveUsers.entries()) {
+      if (id === excludeId || conn.ws.readyState !== 1) continue;
+      const matches = viewOnly
+        ? conn.viewServerId === serverId
+        : (conn.viewServerId === serverId || conn.voiceServerId === serverId);
+      if (matches) conn.ws.send(msg);
     }
   }
 
   function countVoiceHumans(serverId, channelId) {
     if (!serverId || !channelId) return 0;
-    const members = liveRooms.get(serverId);
-    if (!members) return 0;
     let count = 0;
-    for (const m of members.values()) {
-      if (m.channelId === channelId) count++;
+    for (const conn of liveUsers.values()) {
+      if (conn.voiceServerId === serverId && conn.voiceChannelId === channelId) count++;
     }
     return count;
   }
 
   function broadcastVoiceChannel(serverId, channelId, payload) {
-    const members = liveRooms.get(serverId);
-    if (!members) return;
+    if (!serverId || !channelId) return;
     const msg = JSON.stringify(payload);
-    for (const m of members.values()) {
-      if (m.channelId === channelId && m.ws.readyState === 1) m.ws.send(msg);
+    for (const conn of liveUsers.values()) {
+      if (conn.voiceServerId === serverId && conn.voiceChannelId === channelId && conn.ws.readyState === 1) {
+        conn.ws.send(msg);
+      }
     }
   }
 
@@ -182,7 +256,72 @@ function createSeseGelServer(options = {}) {
   }
 
   function notifyVoiceMusic(serverId, channelId, message) {
-    broadcastVoiceChannel(serverId, channelId, { type: 'music-notice', channelId, message });
+    broadcastVoiceChannel(serverId, channelId, { type: 'music-notice', serverId, channelId, message });
+  }
+
+  function notifyWatcherCount(serverId, targetId) {
+    if (!serverId || !targetId) return;
+    const target = liveUsers.get(targetId);
+    if (!target || target.voiceServerId !== serverId || !target.voiceChannelId) return;
+    let count = 0;
+    for (const conn of liveUsers.values()) {
+      if (
+        conn.user.id !== targetId &&
+        conn.watchingPeerId === targetId &&
+        conn.voiceServerId === serverId &&
+        conn.voiceChannelId === target.voiceChannelId
+      ) {
+        count++;
+      }
+    }
+    sendJson(target.ws, { type: 'watchers-updated', serverId, count });
+  }
+
+  function leaveVoiceForConn(conn) {
+    if (!conn || !conn.voiceServerId || !conn.voiceChannelId) return false;
+    const prevSrv = conn.voiceServerId;
+    const prevCh = conn.voiceChannelId;
+    const prevWatch = conn.watchingPeerId;
+    conn.voiceServerId = null;
+    conn.voiceChannelId = null;
+    conn.watchingPeerId = null;
+    conn.camOn = false;
+    conn.screenOn = false;
+    conn.speaking = false;
+    conn.camStreamId = null;
+    conn.screenStreamId = null;
+
+    if (prevWatch) notifyWatcherCount(prevSrv, prevWatch);
+    for (const other of liveUsers.values()) {
+      if (other.voiceServerId === prevSrv && other.watchingPeerId === conn.user.id) {
+        other.watchingPeerId = null;
+      }
+    }
+    broadcastRoom(
+      prevSrv,
+      {
+        type: 'member-moved',
+        serverId: prevSrv,
+        member: serializeConnForServer(conn, prevSrv),
+        fromChannelId: prevCh,
+        toChannelId: null,
+      },
+      conn.user.id
+    );
+    music.onVoiceChannelMembersChanged(prevSrv, prevCh, countVoiceHumans(prevSrv, prevCh), broadcastMusicRoom);
+    return true;
+  }
+
+  function broadcastPresenceToUserServers(userId, isOnline) {
+    const userServers = store.getUserServers(userId);
+    const conn = liveUsers.get(userId);
+    for (const srv of userServers) {
+      if (isOnline && conn) {
+        broadcastRoom(srv.id, { type: 'member-joined', serverId: srv.id, member: serializeConnForServer(conn, srv.id) }, userId);
+      } else {
+        broadcastRoom(srv.id, { type: 'member-left', serverId: srv.id, peerId: userId }, userId);
+      }
+    }
   }
 
   // ---- AUTH ENDPOINTS ----
@@ -212,8 +351,8 @@ function createSeseGelServer(options = {}) {
   });
 
   // Render Free disk sıfırlanırsa istemcinin kendi PC'sindeki yedeği sunucuya geri yükler (var olan hesabı/sunucuyu asla ezmez)
-  app.post('/api/auth/restore-backup', express.json({ limit: '2mb' }), (req, res) => {
-    if (!checkRateLimit(`rst:${getClientIp(req)}`, 10, 60_000)) {
+  app.post('/api/auth/restore-backup', express.json({ limit: '5mb' }), (req, res) => {
+    if (!checkRateLimit(`rst:${getClientIp(req)}`, 15, 60_000)) {
       return res.status(429).json({ ok: false, error: 'Çok fazla deneme, biraz bekle.' });
     }
     const r = store.restoreClientBackup({
@@ -223,6 +362,8 @@ function createSeseGelServer(options = {}) {
       avatar: req.body?.avatar,
       servers: req.body?.servers,
       messagesByChannel: req.body?.messagesByChannel,
+      lastServerId: req.body?.lastServerId || null,
+      lastChannelId: req.body?.lastChannelId || null,
     });
     if (!r.ok) return res.status(403).json(r);
     res.json(r);
@@ -313,10 +454,9 @@ function createSeseGelServer(options = {}) {
   });
 
   app.get('/api/health', (_req, res) => {
-    let online = 0, inVoice = 0;
-    for (const members of liveRooms.values()) {
-      online += members.size;
-      for (const m of members.values()) if (m.channelId) inVoice++;
+    let online = liveUsers.size, inVoice = 0;
+    for (const conn of liveUsers.values()) {
+      if (conn.voiceChannelId) inVoice++;
     }
     const dbStats = store.getStats();
     res.json({
@@ -362,56 +502,27 @@ function createSeseGelServer(options = {}) {
     ws.isAlive = true;
 
     let selfUser = null; // { id, name, avatar, ... }
-    let currentServerId = null;
-    let currentTextChannelId = null;
-
-    const notifyWatcherCount = (serverId, targetId) => {
-      const members = liveRooms.get(serverId);
-      if (!members || !targetId) return;
-      const target = members.get(targetId);
-      if (!target) return;
-      let count = 0;
-      for (const m of members.values()) {
-        if (m.id !== targetId && m.watchingPeerId === targetId && m.channelId && m.channelId === target.channelId) count++;
-      }
-      sendJson(target.ws, { type: 'watchers-updated', count });
-    };
-
-    const detachFromRoom = () => {
-      if (currentServerId && selfUser) {
-        const srvId = currentServerId;
-        const members = liveRooms.get(srvId);
-        const cur = members?.get(selfUser.id);
-        if (cur && cur.ws === ws) {
-          const prevWatch = cur.watchingPeerId;
-          const prevVoiceCh = cur.channelId;
-          members.delete(selfUser.id);
-          broadcastRoom(srvId, { type: 'member-left', peerId: selfUser.id });
-          if (prevWatch) notifyWatcherCount(srvId, prevWatch);
-          if (prevVoiceCh) {
-            music.onVoiceChannelMembersChanged(srvId, prevVoiceCh, countVoiceHumans(srvId, prevVoiceCh), broadcastMusicRoom);
-          }
-        }
-      }
-      currentServerId = null;
-      currentTextChannelId = null;
-    };
+    let selfConn = null; // reference to liveUsers entry
 
     const detachSocket = () => {
-      detachFromRoom();
-      if (selfUser && liveUsers.get(selfUser.id)?.ws === ws) {
+      if (selfUser && selfConn && liveUsers.get(selfUser.id)?.ws === ws) {
+        leaveVoiceForConn(selfConn);
         liveUsers.delete(selfUser.id);
+        broadcastPresenceToUserServers(selfUser.id, false);
+      }
+      if (selfConn) {
+        selfConn.viewServerId = null;
+        selfConn.viewTextChannelId = null;
       }
     };
 
-    const enterServerRoom = (serverId, requestedTextChId = null, lastSeq = 0, muted = false, deafened = false) => {
-      if (!selfUser) return false;
+    const enterServerRoom = (serverId, requestedTextChId = null, lastSeq = 0, muted = null, deafened = null) => {
+      if (!selfUser || !selfConn) return false;
       const userServers = store.getUserServers(selfUser.id);
       const targetSrvMeta = userServers.find((s) => s.id === serverId);
       if (!targetSrvMeta) return false;
 
-      detachFromRoom();
-
+      // IMPORTANT: Do NOT leave voice when switching viewed server! Voice persists in selfConn.voiceServerId.
       const { textChannels, voiceChannels } = store.getServerChannels(serverId);
       const activeTextCh =
         textChannels.find((c) => c.id === requestedTextChId) ||
@@ -419,34 +530,14 @@ function createSeseGelServer(options = {}) {
         textChannels[0] ||
         { id: 'genel', name: 'genel', type: 'text', locked: true };
 
-      currentServerId = serverId;
-      currentTextChannelId = activeTextCh.id;
+      selfConn.viewServerId = serverId;
+      selfConn.viewTextChannelId = activeTextCh.id;
+      if (typeof muted === 'boolean' && !selfConn.voiceChannelId) selfConn.muted = muted;
+      if (typeof deafened === 'boolean' && !selfConn.voiceChannelId) selfConn.deafened = deafened;
+
       store.setUserLastLocation(selfUser.id, serverId, activeTextCh.id);
       selfUser = store.getUser(selfUser.id) || selfUser;
-
-      const uEntry = liveUsers.get(selfUser.id);
-      if (uEntry) { uEntry.serverId = serverId; uEntry.textChannelId = activeTextCh.id; }
-
-      const members = getLiveRoom(serverId);
-      const member = {
-        ws,
-        id: selfUser.id,
-        name: selfUser.name,
-        avatar: selfUser.avatar,
-        roleName: targetSrvMeta.roleName,
-        isOwner: targetSrvMeta.isOwner,
-        channelId: null, // NEVER auto-join voice channel on startup/switch!
-        watchingPeerId: null,
-        muted: Boolean(muted),
-        deafened: Boolean(deafened),
-        camOn: false,
-        screenOn: false,
-        speaking: false,
-        camStreamId: null,
-        screenStreamId: null,
-        joinedAt: targetSrvMeta.joinedAt,
-      };
-      members.set(selfUser.id, member);
+      selfConn.user = selfUser;
 
       const auth = store.canAccessChannel(serverId, selfUser.id, activeTextCh.id, PERM_VIEW_HISTORY);
       let history = { messages: [], hasMore: false, oldestSeq: null, latestSeq: null };
@@ -458,14 +549,9 @@ function createSeseGelServer(options = {}) {
         history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
       }
 
-      const registeredMembers = store.getServerMembers(serverId).map((m) => ({
-        id: m.id,
-        name: m.name,
-        avatar: m.avatar || '',
-        role: m.role_name,
-        isOwner: m.id === targetSrvMeta.ownerId,
-        online: members.has(m.id),
-      }));
+      const onlineMembers = getOnlineServerMembers(serverId);
+      const registeredMembers = getRegisteredServerMembers(serverId);
+      const voiceSrv = selfConn.voiceServerId ? store.getServer(selfConn.voiceServerId) : null;
 
       sendJson(ws, {
         type: 'server-snapshot',
@@ -480,8 +566,15 @@ function createSeseGelServer(options = {}) {
         textChannels,
         activeTextChannelId: activeTextCh.id,
         channels: voiceChannels,
-        members: Array.from(members.values()).map(serializeMember),
+        members: onlineMembers,
         registeredMembers,
+        voiceState: selfConn.voiceServerId && selfConn.voiceChannelId
+          ? {
+              serverId: selfConn.voiceServerId,
+              serverName: voiceSrv ? voiceSrv.name : '',
+              channelId: selfConn.voiceChannelId,
+            }
+          : null,
         chatHistory: history.messages,
         hasMoreHistory: history.hasMore,
         oldestSeq: history.oldestSeq,
@@ -491,12 +584,15 @@ function createSeseGelServer(options = {}) {
         serverNow: Date.now(),
         maxPeersPerChannel: MAX_PEERS_PER_CHANNEL,
       });
-      broadcastRoom(serverId, { type: 'member-joined', member: serializeMember(member) }, selfUser.id);
       return true;
     };
 
     const sendNoServers = (notice = '') => {
-      detachFromRoom();
+      if (selfConn) {
+        leaveVoiceForConn(selfConn);
+        selfConn.viewServerId = null;
+        selfConn.viewTextChannelId = null;
+      }
       if (!selfUser) return;
       sendJson(ws, {
         type: 'no-servers',
@@ -512,14 +608,11 @@ function createSeseGelServer(options = {}) {
     ws.on('message', (raw, isBinary) => {
       ws.isAlive = true;
       if (isBinary) {
-        if (!currentServerId || !selfUser) return;
-        const members = liveRooms.get(currentServerId);
-        const sender = members?.get(selfUser.id);
-        if (!sender || !sender.channelId) return;
+        if (!selfUser || !selfConn || !selfConn.voiceServerId || !selfConn.voiceChannelId) return;
         const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
         if (buf.length < 10) return;
         const magic = buf.toString('ascii', 0, 4);
-        if (magic !== 'CDA1' && magic !== 'CDV1') return;
+        if (magic !== 'CDA1' && magic !== 'CDV1' && magic !== 'CDS1') return;
 
         const idBuf = Buffer.from(selfUser.id, 'utf8');
         const out = Buffer.allocUnsafe(5 + idBuf.length + (buf.length - 4));
@@ -528,10 +621,12 @@ function createSeseGelServer(options = {}) {
         idBuf.copy(out, 5);
         buf.copy(out, 5 + idBuf.length, 4);
 
-        const maxBuf = magic === 'CDV1' ? 768 * 1024 : 131072;
-        for (const [id, m] of members.entries()) {
-          if (id === selfUser.id || m.channelId !== sender.channelId || m.ws.readyState !== 1) continue;
-          if (magic === 'CDV1' && m.watchingPeerId !== selfUser.id) continue;
+        const maxBuf = magic === 'CDV1' ? 768 * 1024 : magic === 'CDS1' ? 196608 : 131072;
+        const vSrv = selfConn.voiceServerId;
+        const vCh = selfConn.voiceChannelId;
+        for (const [id, m] of liveUsers.entries()) {
+          if (id === selfUser.id || m.voiceServerId !== vSrv || m.voiceChannelId !== vCh || m.ws.readyState !== 1) continue;
+          if ((magic === 'CDV1' || magic === 'CDS1') && m.watchingPeerId !== selfUser.id) continue;
           if (m.ws.bufferedAmount < maxBuf) m.ws.send(out, { binary: true });
         }
         return;
@@ -555,6 +650,7 @@ function createSeseGelServer(options = {}) {
         // Kick any previous duplicate socket for the SAME userId
         const prev = liveUsers.get(user.id);
         if (prev && prev.ws !== ws) {
+          leaveVoiceForConn(prev);
           try {
             if (prev.ws.readyState === 1) {
               prev.ws.send(JSON.stringify({ type: 'replaced' }));
@@ -566,15 +662,38 @@ function createSeseGelServer(options = {}) {
         }
 
         selfUser = user;
-        liveUsers.set(user.id, { ws, user, serverId: null, textChannelId: null });
+        selfConn = {
+          ws,
+          user,
+          viewServerId: null,
+          viewTextChannelId: null,
+          voiceServerId: null,
+          voiceChannelId: null,
+          watchingPeerId: null,
+          muted: Boolean(data.muted),
+          deafened: Boolean(data.deafened),
+          camOn: false,
+          screenOn: false,
+          speaking: false,
+          camStreamId: null,
+          screenStreamId: null,
+          connectedAt: Date.now(),
+        };
+        liveUsers.set(user.id, selfConn);
 
         // If opening with a pending invite code, redeem it first!
         let invitedServerId = null;
         if (typeof data.inviteCode === 'string' && data.inviteCode.trim()) {
           const r = store.redeemInvite(data.inviteCode, user.id);
-          if (r.ok) invitedServerId = r.server.id;
-          else sendJson(ws, { type: 'error', message: r.error });
+          if (r.ok) {
+            invitedServerId = r.server.id;
+            broadcastRoom(r.server.id, { type: 'registered-members-updated', serverId: r.server.id, registeredMembers: getRegisteredServerMembers(r.server.id) }, user.id);
+          } else {
+            sendJson(ws, { type: 'error', message: r.error });
+          }
         }
+
+        broadcastPresenceToUserServers(user.id, true);
 
         const userServers = store.getUserServers(user.id);
         if (userServers.length === 0) {
@@ -596,7 +715,7 @@ function createSeseGelServer(options = {}) {
         return;
       }
 
-      if (!selfUser) {
+      if (!selfUser || !selfConn) {
         sendJson(ws, { type: 'auth-invalid', message: 'Önce oturum açmalısın.' });
         return;
       }
@@ -617,7 +736,8 @@ function createSeseGelServer(options = {}) {
         if (candidateCode && store.findActiveInvite(candidateCode)) {
           const joined = store.redeemInvite(candidateCode, selfUser.id);
           if (joined.ok) {
-            enterServerRoom(joined.server.id, null, 0, false, false);
+            broadcastRoom(joined.server.id, { type: 'registered-members-updated', serverId: joined.server.id, registeredMembers: getRegisteredServerMembers(joined.server.id) }, selfUser.id);
+            enterServerRoom(joined.server.id, null, 0);
             sendJson(ws, { type: 'notice', message: `Bu bir davet koduydu — yeni sunucu açmak yerine "${joined.server.name}" sunucusuna katıldın!` });
             return;
           }
@@ -631,7 +751,7 @@ function createSeseGelServer(options = {}) {
         if (!name) { sendJson(ws, { type: 'error', message: 'Sunucu adı yazmalısın.' }); return; }
         const icon = sanitizeAvatar(data.icon);
         const srv = store.createNewServer({ ownerId: selfUser.id, name, icon });
-        enterServerRoom(srv.id, 'genel', 0, false, false);
+        enterServerRoom(srv.id, 'genel', 0);
         return;
       }
 
@@ -642,28 +762,34 @@ function createSeseGelServer(options = {}) {
         }
         const res = store.redeemInvite(data.code, selfUser.id);
         if (!res.ok) { sendJson(ws, { type: 'error', message: res.error }); return; }
-        enterServerRoom(res.server.id, null, 0, false, false);
+        broadcastRoom(res.server.id, { type: 'registered-members-updated', serverId: res.server.id, registeredMembers: getRegisteredServerMembers(res.server.id) }, selfUser.id);
+        enterServerRoom(res.server.id, null, 0);
         return;
       }
 
       if (data.type === 'open-server') {
         const sid = sanitizeId(data.serverId);
-        if (!enterServerRoom(sid, sanitizeId(data.textChannelId), 0, false, false)) {
+        if (!enterServerRoom(sid, sanitizeId(data.textChannelId), 0)) {
           const list = store.getUserServers(selfUser.id);
-          if (list.length > 0) enterServerRoom(list[0].id, null, 0, false, false);
+          if (list.length > 0) enterServerRoom(list[0].id, null, 0);
           else sendNoServers('Artık bu sunucunun üyesi değilsin.');
         }
         return;
       }
 
       if (data.type === 'leave-server') {
-        const targetSid = sanitizeId(data.serverId) || currentServerId;
+        const targetSid = sanitizeId(data.serverId) || selfConn.viewServerId;
         const lRes = store.leaveServer(targetSid, selfUser.id);
         if (!lRes.ok) {
           sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: lRes.error });
           return;
         }
-        if (targetSid === currentServerId) detachFromRoom();
+        if (selfConn.voiceServerId === targetSid) leaveVoiceForConn(selfConn);
+        if (selfConn.viewServerId === targetSid) {
+          selfConn.viewServerId = null;
+          selfConn.viewTextChannelId = null;
+        }
+        broadcastRoom(targetSid, { type: 'registered-member-removed', serverId: targetSid, userId: selfUser.id }, selfUser.id);
         sendJson(ws, {
           type: 'server-left',
           serverId: targetSid,
@@ -674,8 +800,8 @@ function createSeseGelServer(options = {}) {
       }
 
       if (data.type === 'get-messages') {
-        const targetServerId = sanitizeId(data.serverId) || currentServerId;
-        const targetChannelId = sanitizeId(data.channelId) || currentTextChannelId || 'genel';
+        const targetServerId = sanitizeId(data.serverId) || selfConn.viewServerId;
+        const targetChannelId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
         const auth = store.canAccessChannel(targetServerId, selfUser.id, targetChannelId, PERM_VIEW_HISTORY);
         if (!auth.ok) {
           sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason });
@@ -692,17 +818,225 @@ function createSeseGelServer(options = {}) {
         return;
       }
 
-      if (data.type === 'state' && !currentServerId) {
-        const nextName = typeof data.name === 'string' ? sanitizeName(data.name) : selfUser.name;
-        const nextAv = typeof data.avatar === 'string' ? sanitizeAvatar(data.avatar) : selfUser.avatar;
-        selfUser = store.updateUserProfile(selfUser.id, nextName, nextAv);
+      // ---- VOICE & STREAM CONTROLS (WORK ACROSS SERVERS!) ----
+      if (data.type === 'join-channel') {
+        const targetSid = sanitizeId(data.serverId) || selfConn.viewServerId;
+        if (!targetSid) return;
+        const memCheck = store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY);
+        if (!memCheck.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: memCheck.reason }); return; }
+
+        const { voiceChannels } = store.getServerChannels(targetSid);
+        const reqCh = sanitizeId(data.channelId);
+        const target = voiceChannels.find((c) => c.id === reqCh) || voiceChannels[0];
+        if (!target) return;
+
+        let count = 0;
+        for (const m of liveUsers.values()) {
+          if (m.user.id !== selfUser.id && m.voiceServerId === targetSid && m.voiceChannelId === target.id) count++;
+        }
+        if (count >= MAX_PEERS_PER_CHANNEL) { sendJson(ws, { type: 'error', message: 'Ses kanalı dolu.' }); return; }
+
+        // If switching voice from a DIFFERENT server, cleanly leave the old voice server first
+        let fromChannelId = null;
+        if (selfConn.voiceServerId && selfConn.voiceServerId !== targetSid) {
+          leaveVoiceForConn(selfConn);
+        } else {
+          fromChannelId = selfConn.voiceChannelId;
+          if (fromChannelId !== target.id && selfConn.watchingPeerId) {
+            const pw = selfConn.watchingPeerId;
+            selfConn.watchingPeerId = null;
+            notifyWatcherCount(targetSid, pw);
+          }
+        }
+
+        selfConn.voiceServerId = targetSid;
+        selfConn.voiceChannelId = target.id;
+        if (typeof data.muted === 'boolean') selfConn.muted = data.muted;
+        if (typeof data.deafened === 'boolean') selfConn.deafened = data.deafened;
+        if (typeof data.camOn === 'boolean') selfConn.camOn = data.camOn;
+        if (typeof data.screenOn === 'boolean') selfConn.screenOn = data.screenOn;
+        selfConn.camStreamId = data.camStreamId || null;
+        selfConn.screenStreamId = data.screenStreamId || null;
+
+        const peersInCh = [];
+        for (const m of liveUsers.values()) {
+          if (m.user.id !== selfUser.id && m.voiceServerId === targetSid && m.voiceChannelId === target.id) {
+            peersInCh.push(serializeConnForServer(m, targetSid));
+          }
+        }
+
+        const srvObj = store.getServer(targetSid);
+        sendJson(ws, {
+          type: 'voice-joined',
+          serverId: targetSid,
+          serverName: srvObj ? srvObj.name : '',
+          channelId: target.id,
+          channelName: target.name,
+          peers: peersInCh,
+        });
+        broadcastRoom(
+          targetSid,
+          {
+            type: 'member-moved',
+            serverId: targetSid,
+            member: serializeConnForServer(selfConn, targetSid),
+            fromChannelId,
+            toChannelId: target.id,
+          },
+          selfUser.id
+        );
+        if (fromChannelId && fromChannelId !== target.id) {
+          music.onVoiceChannelMembersChanged(targetSid, fromChannelId, countVoiceHumans(targetSid, fromChannelId), broadcastMusicRoom);
+        }
+        music.onVoiceChannelMembersChanged(targetSid, target.id, countVoiceHumans(targetSid, target.id), broadcastMusicRoom);
+        sendJson(ws, { type: 'music-state', ...music.getRoomSnapshot(targetSid, target.id) });
         return;
       }
 
+      if (data.type === 'leave-channel') {
+        leaveVoiceForConn(selfConn);
+        return;
+      }
+
+      if (data.type === 'watch-stream') {
+        const vSrv = selfConn.voiceServerId;
+        if (!vSrv) return;
+        const prevWatch = selfConn.watchingPeerId;
+        const targetConn = typeof data.targetPeerId === 'string' ? liveUsers.get(data.targetPeerId) : null;
+        const nextWatch = targetConn && targetConn.voiceServerId === vSrv ? targetConn.user.id : null;
+        selfConn.watchingPeerId = nextWatch;
+        if (prevWatch && prevWatch !== nextWatch) notifyWatcherCount(vSrv, prevWatch);
+        if (nextWatch) notifyWatcherCount(vSrv, nextWatch);
+        return;
+      }
+
+      if (data.type === 'signal') {
+        if (!selfConn.voiceServerId || !selfConn.voiceChannelId) return;
+        const target = liveUsers.get(data.to);
+        if (!target || target.voiceServerId !== selfConn.voiceServerId) return;
+        sendJson(target.ws, {
+          type: 'signal',
+          serverId: selfConn.voiceServerId,
+          from: selfUser.id,
+          description: data.description || undefined,
+          candidate: data.candidate || undefined,
+        });
+        return;
+      }
+
+      if (data.type === 'state') {
+        let profileChanged = false;
+        const nextName = typeof data.name === 'string' ? sanitizeName(data.name) : selfUser.name;
+        const nextAv = typeof data.avatar === 'string' ? sanitizeAvatar(data.avatar) : selfUser.avatar;
+        if (nextName !== selfUser.name || nextAv !== selfUser.avatar) {
+          selfUser = store.updateUserProfile(selfUser.id, nextName, nextAv);
+          selfConn.user = selfUser;
+          profileChanged = true;
+        }
+        if (typeof data.muted === 'boolean') selfConn.muted = data.muted;
+        if (typeof data.deafened === 'boolean') selfConn.deafened = data.deafened;
+        if (typeof data.camOn === 'boolean') selfConn.camOn = data.camOn;
+        if (typeof data.screenOn === 'boolean') selfConn.screenOn = data.screenOn;
+        if (typeof data.speaking === 'boolean') selfConn.speaking = data.speaking;
+        if ('camStreamId' in data) selfConn.camStreamId = data.camStreamId || null;
+        if ('screenStreamId' in data) selfConn.screenStreamId = data.screenStreamId || null;
+
+        const notified = new Set();
+        if (selfConn.voiceServerId) {
+          notified.add(selfConn.voiceServerId);
+          broadcastRoom(selfConn.voiceServerId, { type: 'member-state', serverId: selfConn.voiceServerId, member: serializeConnForServer(selfConn, selfConn.voiceServerId) }, selfUser.id);
+        }
+        if (selfConn.viewServerId && !notified.has(selfConn.viewServerId)) {
+          notified.add(selfConn.viewServerId);
+          broadcastRoom(selfConn.viewServerId, { type: 'member-state', serverId: selfConn.viewServerId, member: serializeConnForServer(selfConn, selfConn.viewServerId) }, selfUser.id);
+        }
+        if (profileChanged) {
+          for (const srv of store.getUserServers(selfUser.id)) {
+            if (!notified.has(srv.id)) {
+              broadcastRoom(srv.id, { type: 'member-state', serverId: srv.id, member: serializeConnForServer(selfConn, srv.id) }, selfUser.id);
+            }
+          }
+        }
+        return;
+      }
+
+      if (data.type === 'music-play' || data.type === 'music-search' || data.type === 'music-pick' ||
+          data.type === 'music-radio' || data.type === 'music-pause' || data.type === 'music-resume' ||
+          data.type === 'music-skip' || data.type === 'music-wrong' || data.type === 'music-stop' ||
+          data.type === 'music-track-ended' || data.type === 'music-track-error' || data.type === 'music-duration') {
+        const srvId = selfConn.voiceServerId;
+        const voiceChId = selfConn.voiceChannelId;
+        if (!srvId || !voiceChId) {
+          sendJson(ws, { type: 'error', code: 'VOICE_REQUIRED', message: 'Müzik komutu vermek için önce bir ses kanalına gir.' });
+          return;
+        }
+        const uid = selfUser.id;
+        const uName = selfUser.name;
+
+        if (data.type === 'music-play') {
+          music.handlePlayInput(srvId, voiceChId, data.query, uid, uName, broadcastMusicRoom).then((res) => {
+            if (!res.ok) {
+              sendJson(ws, { type: 'error', code: res.code || 'MUSIC_ERROR', message: res.error });
+            } else if (res.isPlaylist) {
+              notifyVoiceMusic(srvId, voiceChId, `Playlist eklendi: ${res.playlistTitle} (${res.addedCount} parça)`);
+            } else if (res.queued) {
+              sendJson(ws, { type: 'music-notice', serverId: srvId, channelId: voiceChId, message: `Sıraya eklendi: ${res.track.title}` });
+            }
+          }).catch(() => {
+            sendJson(ws, { type: 'error', message: 'Parça başlatılamadı.' });
+          });
+        } else if (data.type === 'music-search') {
+          music.searchYouTube(data.query, uid).then((res) => {
+            if (!res.ok) {
+              sendJson(ws, { type: 'error', code: res.code || 'MUSIC_ERROR', message: res.error });
+            } else {
+              sendJson(ws, {
+                type: 'music-search-results',
+                query: String(data.query || '').trim(),
+                fromCache: Boolean(res.fromCache),
+                results: res.items.slice(0, 5),
+              });
+            }
+          }).catch(() => {
+            sendJson(ws, { type: 'error', message: 'Arama yapılamadı.' });
+          });
+        } else if (data.type === 'music-pick') {
+          const res = music.handlePickSearchResult(srvId, voiceChId, data.item, uName, broadcastMusicRoom);
+          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
+          else if (res.queued) sendJson(ws, { type: 'music-notice', serverId: srvId, channelId: voiceChId, message: `Sıraya eklendi: ${res.track.title}` });
+        } else if (data.type === 'music-radio') {
+          const res = music.handleRadioInput(srvId, voiceChId, data.query, uName, broadcastMusicRoom);
+          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
+          else if (res.queued) sendJson(ws, { type: 'music-notice', serverId: srvId, channelId: voiceChId, message: `Radyo sıraya eklendi: ${res.track.title}` });
+        } else if (data.type === 'music-pause') {
+          const res = music.pause(srvId, voiceChId, broadcastMusicRoom);
+          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
+        } else if (data.type === 'music-resume') {
+          const res = music.resume(srvId, voiceChId, broadcastMusicRoom);
+          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
+        } else if (data.type === 'music-skip') {
+          const res = music.skip(srvId, voiceChId, broadcastMusicRoom);
+          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
+        } else if (data.type === 'music-wrong') {
+          const res = music.wrongSong(srvId, voiceChId, broadcastMusicRoom);
+          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
+          else notifyVoiceMusic(srvId, voiceChId, `Sonraki sonuca geçildi: ${res.track.title}`);
+        } else if (data.type === 'music-stop') {
+          music.stop(srvId, voiceChId, broadcastMusicRoom);
+        } else if (data.type === 'music-track-ended') {
+          music.reportTrackEnded(srvId, voiceChId, String(data.instanceId || ''), broadcastMusicRoom);
+        } else if (data.type === 'music-track-error') {
+          music.reportTrackError(srvId, voiceChId, String(data.instanceId || ''), broadcastMusicRoom, (note) => {
+            notifyVoiceMusic(srvId, voiceChId, note);
+          });
+        } else if (data.type === 'music-duration') {
+          music.updateTrackDuration(srvId, voiceChId, String(data.instanceId || ''), data.durationSec, broadcastMusicRoom);
+        }
+        return;
+      }
+
+      const currentServerId = selfConn.viewServerId;
       if (!currentServerId) return;
-      const members = liveRooms.get(currentServerId);
-      const selfMember = members?.get(selfUser.id);
-      if (!selfMember) return;
 
       if (data.type === 'open-text-channel') {
         const chId = sanitizeId(data.channelId);
@@ -711,10 +1045,8 @@ function createSeseGelServer(options = {}) {
           sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason || 'Yazı kanalı bulunamadı.' });
           return;
         }
-        currentTextChannelId = chId;
+        selfConn.viewTextChannelId = chId;
         store.setUserLastLocation(selfUser.id, currentServerId, chId);
-        const uEntry = liveUsers.get(selfUser.id);
-        if (uEntry) uEntry.textChannelId = chId;
         const page = store.getRecentMessages(currentServerId, chId, PAGE_SIZE);
         sendJson(ws, {
           type: 'text-channel-opened',
@@ -754,53 +1086,6 @@ function createSeseGelServer(options = {}) {
         const isOwner = perm.server.owner_id === selfUser.id;
         store.revokeInvite(targetSid, data.code);
         sendJson(ws, { type: 'invites-list', serverId: targetSid, isOwner, invites: store.listServerInvites(targetSid) });
-      } else if (data.type === 'join-channel') {
-        const { voiceChannels } = store.getServerChannels(currentServerId);
-        const reqCh = sanitizeId(data.channelId);
-        const target = voiceChannels.find((c) => c.id === reqCh) || voiceChannels[0];
-        if (!target) return;
-        let count = 0;
-        for (const m of members.values()) if (m.id !== selfUser.id && m.channelId === target.id) count++;
-        if (count >= MAX_PEERS_PER_CHANNEL) { sendJson(ws, { type: 'error', message: 'Ses kanalı dolu.' }); return; }
-
-        const fromChannelId = selfMember.channelId;
-        if (fromChannelId !== target.id && selfMember.watchingPeerId) {
-          const pw = selfMember.watchingPeerId;
-          selfMember.watchingPeerId = null;
-          notifyWatcherCount(currentServerId, pw);
-        }
-        selfMember.channelId = target.id;
-        if (typeof data.muted === 'boolean') selfMember.muted = data.muted;
-        if (typeof data.deafened === 'boolean') selfMember.deafened = data.deafened;
-        if (typeof data.camOn === 'boolean') selfMember.camOn = data.camOn;
-        if (typeof data.screenOn === 'boolean') selfMember.screenOn = data.screenOn;
-        selfMember.camStreamId = data.camStreamId || null;
-        selfMember.screenStreamId = data.screenStreamId || null;
-
-        const peersInCh = Array.from(members.values()).filter((m) => m.id !== selfUser.id && m.channelId === target.id).map(serializeMember);
-        sendJson(ws, { type: 'voice-joined', channelId: target.id, peers: peersInCh });
-        broadcastRoom(currentServerId, { type: 'member-moved', member: serializeMember(selfMember), fromChannelId, toChannelId: target.id }, selfUser.id);
-        if (fromChannelId && fromChannelId !== target.id) {
-          music.onVoiceChannelMembersChanged(currentServerId, fromChannelId, countVoiceHumans(currentServerId, fromChannelId), broadcastMusicRoom);
-        }
-        music.onVoiceChannelMembersChanged(currentServerId, target.id, countVoiceHumans(currentServerId, target.id), broadcastMusicRoom);
-        sendJson(ws, { type: 'music-state', ...music.getRoomSnapshot(currentServerId, target.id) });
-      } else if (data.type === 'leave-channel') {
-        if (!selfMember.channelId) return;
-        const fromChannelId = selfMember.channelId;
-        const prevWatch = selfMember.watchingPeerId;
-        selfMember.channelId = null; selfMember.watchingPeerId = null; selfMember.camOn = false; selfMember.screenOn = false;
-        selfMember.speaking = false; selfMember.camStreamId = null; selfMember.screenStreamId = null;
-        if (prevWatch) notifyWatcherCount(currentServerId, prevWatch);
-        for (const m of members.values()) if (m.watchingPeerId === selfUser.id) m.watchingPeerId = null;
-        broadcastRoom(currentServerId, { type: 'member-moved', member: serializeMember(selfMember), fromChannelId, toChannelId: null }, selfUser.id);
-        music.onVoiceChannelMembersChanged(currentServerId, fromChannelId, countVoiceHumans(currentServerId, fromChannelId), broadcastMusicRoom);
-      } else if (data.type === 'watch-stream') {
-        const prevWatch = selfMember.watchingPeerId;
-        const nextWatch = typeof data.targetPeerId === 'string' && members.has(data.targetPeerId) ? data.targetPeerId : null;
-        selfMember.watchingPeerId = nextWatch;
-        if (prevWatch && prevWatch !== nextWatch) notifyWatcherCount(currentServerId, prevWatch);
-        if (nextWatch) notifyWatcherCount(currentServerId, nextWatch);
       } else if (data.type === 'create-channel') {
         const perm = store.hasServerPerm(currentServerId, selfUser.id, PERM_MANAGE_CHANNELS);
         if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
@@ -811,18 +1096,18 @@ function createSeseGelServer(options = {}) {
         let id = slugify(clean);
         if (cur.voiceChannels.some((c) => c.id === id) || cur.textChannels.some((c) => c.id === id)) id = `${id}-${Date.now() % 1000}`;
         const updated = store.createChannel(currentServerId, id, clean, chType);
-        broadcastRoom(currentServerId, { type: 'channels-updated', channels: updated.voiceChannels, textChannels: updated.textChannels, createdId: id });
+        broadcastRoom(currentServerId, { type: 'channels-updated', serverId: currentServerId, channels: updated.voiceChannels, textChannels: updated.textChannels, createdId: id });
       } else if (data.type === 'delete-channel') {
         const perm = store.hasServerPerm(currentServerId, selfUser.id, PERM_MANAGE_CHANNELS);
         if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
         const chId = sanitizeId(data.channelId);
-        if (Array.from(members.values()).some((m) => m.channelId === chId)) {
+        if (countVoiceHumans(currentServerId, chId) > 0) {
           sendJson(ws, { type: 'error', message: 'İçinde konuşan varken ses kanalı silinemez.' });
           return;
         }
         const res = store.deleteChannel(currentServerId, chId);
         if (res.deleted) {
-          broadcastRoom(currentServerId, { type: 'channels-updated', channels: res.voiceChannels, textChannels: res.textChannels, deletedId: chId });
+          broadcastRoom(currentServerId, { type: 'channels-updated', serverId: currentServerId, channels: res.voiceChannels, textChannels: res.textChannels, deletedId: chId });
         }
       } else if (data.type === 'rename-server') {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
@@ -842,13 +1127,12 @@ function createSeseGelServer(options = {}) {
         const kRes = store.kickMember(currentServerId, targetId);
         if (!kRes.ok) { sendJson(ws, { type: 'error', message: kRes.error || 'Üye atılamadı.' }); return; }
 
-        const kickedLive = members.get(targetId);
+        const kickedLive = liveUsers.get(targetId);
         if (kickedLive) {
-          const kickedVoiceCh = kickedLive.channelId;
-          members.delete(targetId);
-          broadcastRoom(currentServerId, { type: 'member-left', peerId: targetId });
-          if (kickedVoiceCh) {
-            music.onVoiceChannelMembersChanged(currentServerId, kickedVoiceCh, countVoiceHumans(currentServerId, kickedVoiceCh), broadcastMusicRoom);
+          if (kickedLive.voiceServerId === currentServerId) leaveVoiceForConn(kickedLive);
+          if (kickedLive.viewServerId === currentServerId) {
+            kickedLive.viewServerId = null;
+            kickedLive.viewTextChannelId = null;
           }
           sendJson(kickedLive.ws, {
             type: 'kicked',
@@ -857,126 +1141,42 @@ function createSeseGelServer(options = {}) {
             servers: store.getUserServers(targetId),
           });
         }
+        broadcastRoom(currentServerId, { type: 'registered-member-removed', serverId: currentServerId, userId: targetId });
         sendJson(ws, { type: 'member-kicked-ok', targetUserId: targetId });
       } else if (data.type === 'delete-server') {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
         const perm = store.hasServerPerm(targetSid, selfUser.id, PERM_DELETE_SERVER);
         if (!perm.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: perm.reason }); return; }
         const srvName = perm.server.name;
-        const affectedMembers = Array.from((liveRooms.get(targetSid) || new Map()).values());
+        const memberRows = store.getServerMembers(targetSid);
+        const affectedIds = new Set(memberRows.map((m) => m.id));
+        for (const conn of liveUsers.values()) {
+          if (conn.voiceServerId === targetSid) leaveVoiceForConn(conn);
+          if (conn.viewServerId === targetSid) {
+            affectedIds.add(conn.user.id);
+            conn.viewServerId = null;
+            conn.viewTextChannelId = null;
+          }
+        }
         music.cleanupServer(targetSid);
         store.deleteServer(targetSid);
-        liveRooms.delete(targetSid);
 
         let notifiedOwner = false;
-        for (const m of affectedMembers) {
-          if (m.id === selfUser.id) notifiedOwner = true;
-          const remaining = store.getUserServers(m.id);
-          sendJson(m.ws, { type: 'server-deleted', serverId: targetSid, serverName: srvName, servers: remaining });
+        for (const uid of affectedIds) {
+          const conn = liveUsers.get(uid);
+          if (!conn) continue;
+          if (uid === selfUser.id) notifiedOwner = true;
+          sendJson(conn.ws, { type: 'server-deleted', serverId: targetSid, serverName: srvName, servers: store.getUserServers(uid) });
         }
         if (!notifiedOwner) {
           sendJson(ws, { type: 'server-deleted', serverId: targetSid, serverName: srvName, servers: store.getUserServers(selfUser.id) });
-        }
-        if (targetSid === currentServerId) {
-          currentServerId = null;
-          currentTextChannelId = null;
-        }
-      } else if (data.type === 'signal') {
-        const target = members.get(data.to);
-        if (!target) return;
-        sendJson(target.ws, { type: 'signal', from: selfUser.id, description: data.description || undefined, candidate: data.candidate || undefined });
-      } else if (data.type === 'state') {
-        let profileChanged = false;
-        if (typeof data.name === 'string') { selfMember.name = sanitizeName(data.name); profileChanged = true; }
-        if (typeof data.avatar === 'string') { selfMember.avatar = sanitizeAvatar(data.avatar); profileChanged = true; }
-        if (profileChanged) selfUser = store.updateUserProfile(selfUser.id, selfMember.name, selfMember.avatar);
-        if (typeof data.muted === 'boolean') selfMember.muted = data.muted;
-        if (typeof data.deafened === 'boolean') selfMember.deafened = data.deafened;
-        if (typeof data.camOn === 'boolean') selfMember.camOn = data.camOn;
-        if (typeof data.screenOn === 'boolean') selfMember.screenOn = data.screenOn;
-        if (typeof data.speaking === 'boolean') selfMember.speaking = data.speaking;
-        if ('camStreamId' in data) selfMember.camStreamId = data.camStreamId || null;
-        if ('screenStreamId' in data) selfMember.screenStreamId = data.screenStreamId || null;
-        broadcastRoom(currentServerId, { type: 'member-state', member: serializeMember(selfMember) }, selfUser.id);
-      } else if (data.type === 'music-play' || data.type === 'music-search' || data.type === 'music-pick' ||
-                 data.type === 'music-radio' || data.type === 'music-pause' || data.type === 'music-resume' ||
-                 data.type === 'music-skip' || data.type === 'music-wrong' || data.type === 'music-stop' ||
-                 data.type === 'music-track-ended' || data.type === 'music-track-error' || data.type === 'music-duration') {
-        // Sadece o sesli odada bulunan kullanıcılar müzik komutu verebilir (sunucu taraflı kontrol)
-        const voiceChId = selfMember.channelId;
-        if (!voiceChId) {
-          sendJson(ws, { type: 'error', code: 'VOICE_REQUIRED', message: 'Müzik komutu vermek için önce bir ses kanalına gir.' });
-          return;
-        }
-        const srvId = currentServerId;
-        const uid = selfUser.id;
-        const uName = selfMember.name;
-
-        if (data.type === 'music-play') {
-          music.handlePlayInput(srvId, voiceChId, data.query, uid, uName, broadcastMusicRoom).then((res) => {
-            if (!res.ok) {
-              sendJson(ws, { type: 'error', code: res.code || 'MUSIC_ERROR', message: res.error });
-            } else if (res.isPlaylist) {
-              notifyVoiceMusic(srvId, voiceChId, `Playlist eklendi: ${res.playlistTitle} (${res.addedCount} parça)`);
-            } else if (res.queued) {
-              sendJson(ws, { type: 'music-notice', channelId: voiceChId, message: `Sıraya eklendi: ${res.track.title}` });
-            }
-          }).catch(() => {
-            sendJson(ws, { type: 'error', message: 'Parça başlatılamadı.' });
-          });
-        } else if (data.type === 'music-search') {
-          music.searchYouTube(data.query, uid).then((res) => {
-            if (!res.ok) {
-              sendJson(ws, { type: 'error', code: res.code || 'MUSIC_ERROR', message: res.error });
-            } else {
-              sendJson(ws, {
-                type: 'music-search-results',
-                query: String(data.query || '').trim(),
-                fromCache: Boolean(res.fromCache),
-                results: res.items.slice(0, 5),
-              });
-            }
-          }).catch(() => {
-            sendJson(ws, { type: 'error', message: 'Arama yapılamadı.' });
-          });
-        } else if (data.type === 'music-pick') {
-          const res = music.handlePickSearchResult(srvId, voiceChId, data.item, uName, broadcastMusicRoom);
-          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
-          else if (res.queued) sendJson(ws, { type: 'music-notice', channelId: voiceChId, message: `Sıraya eklendi: ${res.track.title}` });
-        } else if (data.type === 'music-radio') {
-          const res = music.handleRadioInput(srvId, voiceChId, data.query, uName, broadcastMusicRoom);
-          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
-          else if (res.queued) sendJson(ws, { type: 'music-notice', channelId: voiceChId, message: `Radyo sıraya eklendi: ${res.track.title}` });
-        } else if (data.type === 'music-pause') {
-          const res = music.pause(srvId, voiceChId, broadcastMusicRoom);
-          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
-        } else if (data.type === 'music-resume') {
-          const res = music.resume(srvId, voiceChId, broadcastMusicRoom);
-          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
-        } else if (data.type === 'music-skip') {
-          const res = music.skip(srvId, voiceChId, broadcastMusicRoom);
-          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
-        } else if (data.type === 'music-wrong') {
-          const res = music.wrongSong(srvId, voiceChId, broadcastMusicRoom);
-          if (!res.ok) sendJson(ws, { type: 'error', message: res.error });
-          else notifyVoiceMusic(srvId, voiceChId, `Sonraki sonuca geçildi: ${res.track.title}`);
-        } else if (data.type === 'music-stop') {
-          music.stop(srvId, voiceChId, broadcastMusicRoom);
-        } else if (data.type === 'music-track-ended') {
-          music.reportTrackEnded(srvId, voiceChId, String(data.instanceId || ''), broadcastMusicRoom);
-        } else if (data.type === 'music-track-error') {
-          music.reportTrackError(srvId, voiceChId, String(data.instanceId || ''), broadcastMusicRoom, (note) => {
-            notifyVoiceMusic(srvId, voiceChId, note);
-          });
-        } else if (data.type === 'music-duration') {
-          music.updateTrackDuration(srvId, voiceChId, String(data.instanceId || ''), data.durationSec, broadcastMusicRoom);
         }
       } else if (data.type === 'chat') {
         if (!checkRateLimit(`chat:${selfUser.id}`, 8, 5_000)) {
           sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı mesaj gönderiyorsun, biraz yavaşla.' });
           return;
         }
-        const chId = sanitizeId(data.channelId) || currentTextChannelId || 'genel';
+        const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
         const auth = store.canAccessChannel(currentServerId, selfUser.id, chId, PERM_SEND_MESSAGES);
         if (!auth.ok) { sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: auth.reason }); return; }
         const text = typeof data.text === 'string' ? data.text.trim().slice(0, 600) : '';
@@ -989,13 +1189,13 @@ function createSeseGelServer(options = {}) {
             serverId: currentServerId,
             channelId: chId,
             userId: selfUser.id,
-            authorName: selfMember.name,
-            authorAvatar: selfMember.avatar,
+            authorName: selfUser.name,
+            authorAvatar: selfUser.avatar,
             text,
             attachmentId: attId,
             ts: Date.now(),
           });
-          if (saved) broadcastRoom(currentServerId, { type: 'chat', ...saved });
+          if (saved) broadcastRoom(currentServerId, { type: 'chat', serverId: currentServerId, ...saved }, null, true);
         } catch {
           sendJson(ws, { type: 'error', message: 'Mesaj veritabanına kaydedilemedi.' });
         }

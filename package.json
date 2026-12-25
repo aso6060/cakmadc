@@ -1,10 +1,11 @@
 {
   "name": "sesegel-server",
-  "version": "1.0.1",
+  "version": "1.1.0",
   "description": "ÇakmaDC 7/24 bulut sinyal ve SQLite mesaj sunucusu",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "build:setup": "npx --yes @tauri-apps/cli@2 build --bundles nsis"
   },
   "dependencies": {
     "express": "^4.21.2",
