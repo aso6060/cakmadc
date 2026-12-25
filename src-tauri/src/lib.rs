@@ -464,10 +464,18 @@ mod win_native {
         unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
     }
 
+    fn is_own_child_exe(name: &str) -> bool {
+        let lower = name.to_ascii_lowercase();
+        lower == "msedgewebview2.exe"
+            || lower.contains("cakmadc")
+            || lower.contains("akmadc")
+            || lower.contains("sesegel")
+    }
+
     pub fn trim_tree_working_sets() {
         trim_working_set();
         let self_pid = std::process::id();
-        let mut all_procs: Vec<(u32, u32)> = Vec::new();
+        let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap != INVALID_HANDLE_VALUE && snap != 0 {
@@ -475,7 +483,12 @@ mod win_native {
                 pe.dw_size = size_of::<ProcessEntry32W>() as u32;
                 if Process32FirstW(snap, &mut pe) != 0 {
                     loop {
-                        all_procs.push((pe.th32_process_id, pe.th32_parent_process_id));
+                        let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                        all_procs.push((
+                            pe.th32_process_id,
+                            pe.th32_parent_process_id,
+                            String::from_utf16_lossy(&pe.sz_exe_file[..end]),
+                        ));
                         if Process32NextW(snap, &mut pe) == 0 { break; }
                     }
                 }
@@ -487,8 +500,8 @@ mod win_native {
         let mut changed = true;
         while changed {
             changed = false;
-            for (pid, ppid) in &all_procs {
-                if tree.contains(ppid) && !tree.contains(pid) {
+            for (pid, ppid, name) in &all_procs {
+                if tree.contains(ppid) && !tree.contains(pid) && is_own_child_exe(name) {
                     tree.insert(*pid);
                     changed = true;
                 }
@@ -753,8 +766,8 @@ mod win_native {
         let mut changed = true;
         while changed {
             changed = false;
-            for (pid, ppid, _) in &all_procs {
-                if tree_pids.contains(ppid) && !tree_pids.contains(pid) {
+            for (pid, ppid, name) in &all_procs {
+                if tree_pids.contains(ppid) && !tree_pids.contains(pid) && is_own_child_exe(name) {
                     tree_pids.insert(*pid);
                     changed = true;
                 }
