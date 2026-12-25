@@ -351,6 +351,9 @@ function createDatabase(options = {}) {
     `),
     linkAttachmentToMessage: db.prepare('UPDATE attachments SET message_id = ?, server_id = ? WHERE id = ? AND message_id IS NULL'),
     getAttachment: db.prepare('SELECT id, message_id, server_id, uploader_id, name, mime, size, is_image, url, disk_path, created_at FROM attachments WHERE id = ?'),
+    getMessageAttachments: db.prepare('SELECT id, disk_path FROM attachments WHERE message_id = ?'),
+    deleteMessageAttachments: db.prepare('DELETE FROM attachments WHERE message_id = ?'),
+    deleteMessageById: db.prepare('DELETE FROM messages WHERE id = ? AND server_id = ?'),
     countStats: db.prepare(`
       SELECT
         (SELECT COUNT(*) FROM servers) AS servers,
@@ -634,6 +637,42 @@ function createDatabase(options = {}) {
     return row ? rowToMessage(row) : null;
   }
 
+  function deleteMessage(serverId, messageId, requesterId) {
+    if (!serverId || !messageId || !requesterId) {
+      return { ok: false, error: 'Geçersiz mesaj bilgisi.' };
+    }
+    const mem = stmts.getMembership.get(serverId, requesterId);
+    if (!mem) {
+      return { ok: false, error: 'Bu sunucuda yetkin yok.' };
+    }
+    const row = stmts.getMessageById.get(messageId);
+    if (!row || row.server_id !== serverId) {
+      return { ok: false, error: 'Mesaj bulunamadı.' };
+    }
+    const isAuthor = row.user_id === requesterId;
+    const isAdmin = hasServerPerm(serverId, requesterId, PERM_MANAGE_SERVER).ok;
+    if (!isAuthor && !isAdmin) {
+      return { ok: false, error: 'Sadece kendi mesajlarını silebilirsin.' };
+    }
+    const atts = stmts.getMessageAttachments.all(messageId);
+    db.exec('BEGIN');
+    try {
+      stmts.deleteMessageAttachments.run(messageId);
+      const res = stmts.deleteMessageById.run(messageId, serverId);
+      db.exec('COMMIT');
+      if (!res.changes) return { ok: false, error: 'Mesaj silinemedi.' };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+    for (const a of atts) {
+      if (a.disk_path) {
+        try { fs.unlinkSync(a.disk_path); } catch {}
+      }
+    }
+    return { ok: true, id: row.id, channelId: row.channel_id };
+  }
+
   function getRecentMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, limit = 50) {
     const lim = Math.max(1, Math.min(100, Number(limit) || 50));
     const rows = stmts.getRecentMessages.all(serverId, channelId, lim);
@@ -834,6 +873,7 @@ function createDatabase(options = {}) {
     revokeInvite,
     redeemInvite,
     createMessage,
+    deleteMessage,
     getRecentMessages,
     getOlderMessages,
     getMissedMessages,

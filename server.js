@@ -1244,6 +1244,28 @@ function createSeseGelServer(options = {}) {
         } catch {
           sendJson(ws, { type: 'error', message: 'Mesaj veritabanına kaydedilemedi.' });
         }
+      } else if (data.type === 'delete-message') {
+        if (!checkRateLimit(`delmsg:${selfUser.id}`, 15, 5_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı silme işlemi yapıyorsun.' });
+          return;
+        }
+        const messageId = sanitizeId(data.messageId);
+        if (!messageId) return;
+        try {
+          const res = store.deleteMessage(currentServerId, messageId, selfUser.id);
+          if (!res.ok) {
+            sendJson(ws, { type: 'error', code: 'FORBIDDEN', message: res.error || 'Mesaj silinemedi.' });
+            return;
+          }
+          broadcastRoom(
+            currentServerId,
+            { type: 'message-deleted', serverId: currentServerId, channelId: res.channelId, messageId: res.id },
+            null,
+            true
+          );
+        } catch {
+          sendJson(ws, { type: 'error', message: 'Mesaj silinirken hata oluştu.' });
+        }
       }
     });
 

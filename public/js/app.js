@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=20';
-import { WebRTCMesh } from './webrtc.js?v=20';
-import { MusicPlayer } from './music-player.js?v=20';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=21';
+import { WebRTCMesh } from './webrtc.js?v=21';
+import { MusicPlayer } from './music-player.js?v=21';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -14,6 +14,7 @@ const ICONS = {
   speaker: `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg>`,
   miniMicOff: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/></svg>`,
   miniDeaf: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="1" y1="1" x2="23" y2="23"/><path d="M3 18v-6a9 9 0 0 1 14.3-7.3"/></svg>`,
+  trash: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
 };
 
 const STORAGE_PROFILE = 'sesegel_profile_v1';
@@ -21,6 +22,7 @@ const STORAGE_SETTINGS = 'sesegel_audio_v1';
 const STORAGE_PEER_VOLS = 'sesegel_peer_vols_v1';
 const STORAGE_STREAM_VOLS = 'cakmadc_stream_vols_v1';
 const STORAGE_RECENT_EMOJIS = 'cakmadc_recent_emojis_v1';
+const STORAGE_SERVER_ORDER = 'cakmadc_server_order_v1';
 const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
 const STORAGE_PC_BACKUP = 'cakmadc_pc_backup_v1';
 
@@ -279,6 +281,45 @@ const savedSettings = {
 };
 const savedPeerVolumes = loadJson(STORAGE_PEER_VOLS, {});
 const savedStreamVolumes = loadJson(STORAGE_STREAM_VOLS, {});
+
+function loadServerOrder() {
+  try {
+    const raw = localStorage.getItem(STORAGE_SERVER_ORDER);
+    const parsed = raw ? JSON.parse(raw) : [];
+    return Array.isArray(parsed) ? parsed.filter((id) => typeof id === 'string' && id.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+let savedServerOrder = loadServerOrder();
+
+function saveServerOrder(orderIds, persistBackup = true) {
+  const seen = new Set();
+  const clean = [];
+  for (const id of Array.isArray(orderIds) ? orderIds : []) {
+    if (typeof id === 'string' && id && !seen.has(id)) {
+      seen.add(id);
+      clean.push(id);
+    }
+  }
+  savedServerOrder = clean;
+  try { localStorage.setItem(STORAGE_SERVER_ORDER, JSON.stringify(clean)); } catch {}
+  if (persistBackup) schedulePcBackupSave(true);
+}
+
+function applyServerOrder(servers) {
+  const list = Array.isArray(servers) ? servers.slice() : [];
+  if (list.length <= 1 || savedServerOrder.length === 0) return list;
+  const rank = new Map();
+  savedServerOrder.forEach((id, idx) => rank.set(id, idx));
+  return list
+    .map((srv, idx) => ({ srv, idx, r: rank.has(srv.id) ? rank.get(srv.id) : 100000 + idx }))
+    .sort((a, b) => a.r - b.r)
+    .map((x) => x.srv);
+}
+
+let railJustDraggedUntil = 0;
 
 const audioEngine = new AudioEngine(savedSettings);
 let musicPlayer = null;
@@ -701,6 +742,7 @@ function renderGroupRail() {
   for (const srv of state.servers) {
     const wrap = document.createElement('div');
     wrap.className = `rail-item-wrap${srv.id === state.groupId ? ' active' : ''}`;
+    wrap.dataset.serverId = srv.id;
 
     const pill = document.createElement('span');
     pill.className = 'rail-pill';
@@ -708,18 +750,129 @@ function renderGroupRail() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'rail-item';
-    btn.title = `${srv.name}${srv.isOwner ? ' (Kurucu)' : ''} • Sağ tık: seçenekler`;
+    btn.title = `${srv.name}${srv.isOwner ? ' (Kurucu)' : ''} • Sürükle: sırala • Sağ tık: seçenekler`;
     if (srv.icon) {
       const img = document.createElement('img');
       img.src = srv.icon;
       img.alt = srv.name;
+      img.draggable = false;
       btn.appendChild(img);
     } else {
       btn.style.background = stringToGradient(srv.name);
       btn.textContent = getInitials(srv.name);
     }
 
+    btn.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || state.servers.length < 2) return;
+      const fromIndex = state.servers.findIndex((s) => s.id === srv.id);
+      if (fromIndex === -1) return;
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let dragging = false;
+      let ghost = null;
+      let targetIndex = fromIndex;
+      let railCenterX = 33;
+
+      const clearIndicators = () => {
+        els.groupRailList.querySelectorAll('.rail-drop-before, .rail-drop-after').forEach((el) => {
+          el.classList.remove('rail-drop-before', 'rail-drop-after');
+        });
+      };
+
+      const updateDropTarget = (clientY) => {
+        const wraps = Array.from(els.groupRailList.querySelectorAll('.rail-item-wrap'));
+        clearIndicators();
+        if (wraps.length === 0) return;
+
+        let insertAt = wraps.length;
+        for (let i = 0; i < wraps.length; i++) {
+          const rect = wraps[i].getBoundingClientRect();
+          const midY = rect.top + rect.height / 2;
+          if (clientY < midY) {
+            insertAt = i;
+            break;
+          }
+        }
+        targetIndex = insertAt > fromIndex ? insertAt - 1 : insertAt;
+
+        // Avoid drawing indicator directly adjacent to the dragged item's own slot
+        if (insertAt === fromIndex || insertAt === fromIndex + 1) return;
+        if (insertAt < wraps.length) {
+          wraps[insertAt].classList.add('rail-drop-before');
+        } else {
+          wraps[wraps.length - 1].classList.add('rail-drop-after');
+        }
+      };
+
+      const onMove = (ev) => {
+        if (!dragging) {
+          if (Math.hypot(ev.clientX - startX, ev.clientY - startY) < 6) return;
+          dragging = true;
+          closeAllContextMenus();
+          const btnRect = btn.getBoundingClientRect();
+          railCenterX = btnRect.left + btnRect.width / 2;
+          wrap.classList.add('rail-dragging');
+          els.groupRailList.classList.add('is-reordering');
+
+          ghost = document.createElement('div');
+          ghost.className = 'rail-drag-ghost';
+          if (srv.icon) {
+            const gImg = document.createElement('img');
+            gImg.src = srv.icon;
+            gImg.alt = '';
+            gImg.draggable = false;
+            ghost.appendChild(gImg);
+          } else {
+            ghost.style.background = stringToGradient(srv.name);
+            ghost.textContent = getInitials(srv.name);
+          }
+          ghost.style.left = `${Math.round(railCenterX - 23)}px`;
+          ghost.style.top = `${Math.round(ev.clientY - 23)}px`;
+          document.body.appendChild(ghost);
+        }
+
+        if (ghost) {
+          ghost.style.top = `${Math.round(ev.clientY - 23)}px`;
+        }
+        updateDropTarget(ev.clientY);
+      };
+
+      const finish = (commit) => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onUp);
+        window.removeEventListener('pointercancel', onCancel);
+        clearIndicators();
+        wrap.classList.remove('rail-dragging');
+        els.groupRailList.classList.remove('is-reordering');
+        if (ghost) {
+          ghost.remove();
+          ghost = null;
+        }
+        if (dragging) {
+          railJustDraggedUntil = performance.now() + 260;
+          if (commit && targetIndex !== fromIndex) {
+            const next = state.servers.slice();
+            const [moved] = next.splice(fromIndex, 1);
+            next.splice(targetIndex, 0, moved);
+            state.servers = next;
+            saveServerOrder(next.map((s) => s.id));
+            renderGroupRail();
+            audioEngine.playSound('click');
+          }
+        }
+      };
+
+      const onUp = () => finish(true);
+      const onCancel = () => finish(false);
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onUp);
+      window.addEventListener('pointercancel', onCancel);
+    });
+
     btn.addEventListener('click', () => {
+      if (performance.now() < railJustDraggedUntil) return;
       if (srv.id === state.groupId && state.connectedServer) return;
       switchToServer(srv.id);
     });
@@ -931,6 +1084,7 @@ function emptyPcBackup() {
     profileAvatar: profile.avatar || '',
     lastServerId: null,
     lastTextChannelId: null,
+    serverOrder: [],
     servers: [],
     removedServerIds: [],
     messagesByChannel: {},
@@ -946,6 +1100,7 @@ function normalizePcBackup(d) {
     profileAvatar: typeof d.profileAvatar === 'string' ? d.profileAvatar : '',
     lastServerId: typeof d.lastServerId === 'string' ? d.lastServerId : null,
     lastTextChannelId: typeof d.lastTextChannelId === 'string' ? d.lastTextChannelId : null,
+    serverOrder: Array.isArray(d.serverOrder) ? d.serverOrder.filter((id) => typeof id === 'string' && id.length > 0) : [],
     servers: Array.isArray(d.servers) ? d.servers : [],
     removedServerIds: Array.isArray(d.removedServerIds) ? d.removedServerIds : [],
     messagesByChannel: d.messagesByChannel && typeof d.messagesByChannel === 'object' ? d.messagesByChannel : {},
@@ -1009,6 +1164,9 @@ async function initPcBackupFromDisk() {
     profile.name = cachedPcBackup.profileName;
     if (cachedPcBackup.profileAvatar && !profile.avatar) profile.avatar = cachedPcBackup.profileAvatar;
     saveJson(STORAGE_PROFILE, profile);
+  }
+  if (savedServerOrder.length === 0 && Array.isArray(cachedPcBackup.serverOrder) && cachedPcBackup.serverOrder.length > 0) {
+    saveServerOrder(cachedPcBackup.serverOrder, false);
   }
   return cachedPcBackup;
 }
@@ -1099,6 +1257,7 @@ function savePcBackupNow() {
       profileAvatar: profile.avatar || prev.profileAvatar || '',
       lastServerId: state.groupId || prev.lastServerId || null,
       lastTextChannelId: state.activeTextChannelId || prev.lastTextChannelId || null,
+      serverOrder: savedServerOrder.length > 0 ? savedServerOrder : (prev.serverOrder || []),
       servers: Array.from(nextMap.values()),
       removedServerIds: Array.from(removedSet).slice(-100),
       messagesByChannel: msgsByCh,
@@ -2695,7 +2854,7 @@ function openWs() {
         if (typeof msg.user.avatar === 'string') profile.avatar = msg.user.avatar;
         saveJson(STORAGE_PROFILE, profile);
       }
-      state.servers = incomingServers;
+      state.servers = applyServerOrder(incomingServers);
       state.groupId = msg.groupId;
       state.serverName = msg.serverName || 'ÇakmaDC Sunucusu';
       state.serverIcon = msg.serverIcon || '';
@@ -2785,7 +2944,7 @@ function openWs() {
     } else if (msg.type === 'server-deleted' || msg.type === 'kicked' || msg.type === 'server-left') {
       const wasActive = msg.serverId === state.groupId;
       const wasVoice = msg.serverId === state.voiceServerId;
-      state.servers = Array.isArray(msg.servers) ? msg.servers : [];
+      state.servers = applyServerOrder(Array.isArray(msg.servers) ? msg.servers : []);
       markServerExplicitlyRemoved(msg.serverId);
       const notice = msg.type === 'kicked'
         ? `"${msg.serverName || 'Sunucu'}" sunucusundan çıkarıldın.`
@@ -3069,6 +3228,8 @@ function openWs() {
       appendChat(msg, true);
       schedulePcBackupSave();
       if (msg.from !== state.selfId) audioEngine.playSound('chat');
+    } else if (msg.type === 'message-deleted') {
+      handleMessageDeleted(msg.messageId, msg.serverId, msg.channelId);
     }
   };
 
@@ -3834,6 +3995,76 @@ function buildDayDivider(ts) {
   return div;
 }
 
+function canDeleteMessage(msg) {
+  return Boolean(msg && msg.id && (msg.from === state.selfId || state.isOwner));
+}
+
+async function requestDeleteMessage(msg, skipConfirm = false) {
+  if (!canDeleteMessage(msg)) return;
+  if (!skipConfirm) {
+    const ok = await openConfirmModal({
+      title: 'Mesajı Sil',
+      message: 'Bu mesaj kalıcı olarak silinecek. Emin misin?',
+      confirmText: 'Mesajı Sil',
+    });
+    if (!ok) return;
+  }
+  wsSend({ type: 'delete-message', messageId: msg.id });
+}
+
+function handleMessageDeleted(messageId, serverId, channelId) {
+  if (!messageId) return;
+  // Also purge from cached PC backup so deleted messages cannot come back on cloud reset
+  if (serverId && channelId) {
+    const bk = loadPcBackup();
+    const key = `${serverId}:${channelId}`;
+    if (Array.isArray(bk.messagesByChannel?.[key])) {
+      bk.messagesByChannel[key] = bk.messagesByChannel[key].filter((m) => m?.id !== messageId);
+      bk.updatedAt = Date.now();
+      persistPcBackupObject(bk);
+    }
+  }
+  if (serverId && serverId !== state.groupId) return;
+  if (channelId && channelId !== state.activeTextChannelId) return;
+
+  state.seenMsgIds.delete(messageId);
+  const idx = state.chatMessages.findIndex((m) => m.id === messageId);
+  if (idx !== -1) {
+    state.chatMessages.splice(idx, 1);
+    if (idx < state.chatWindowStart) {
+      state.chatWindowStart = Math.max(0, state.chatWindowStart - 1);
+    }
+  }
+
+  const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
+  for (const row of rows) {
+    if (row.dataset.msgId !== messageId) continue;
+    const dayKey = row.dataset.dayKey;
+    row.remove();
+    if (dayKey) {
+      let hasSameDay = false;
+      for (const r of els.chatMsgs.querySelectorAll('.chat-msg')) {
+        if (r.dataset.dayKey === dayKey) { hasSameDay = true; break; }
+      }
+      if (!hasSameDay) {
+        for (const div of els.chatMsgs.querySelectorAll('.chat-day-divider')) {
+          if (div.dataset.dayKey === dayKey) div.remove();
+        }
+      }
+    }
+    break;
+  }
+
+  if (state.chatMessages.length === 0 && !els.chatMsgs.querySelector('.chat-msg')) {
+    state.chatWindowStart = 0;
+    if (!state.hasMoreHistory) {
+      els.chatMsgs.innerHTML = '<div class="chat-empty">Sohbete hoş geldin. Soldan bir ses kanalına tıklayıp konuşabilir, buradan mesaj, resim veya dosya paylaşabilirsin.</div>';
+    }
+    updateHistoryTopMarker();
+  }
+  schedulePcBackupSave(true);
+}
+
 function buildChatRow(msg, isLive = false) {
   const row = document.createElement('div');
   row.className = isLive ? 'chat-msg chat-msg-new' : 'chat-msg';
@@ -3886,6 +4117,24 @@ function buildChatRow(msg, isLive = false) {
   }
 
   row.append(av, body);
+
+  if (canDeleteMessage(msg)) {
+    const actions = document.createElement('div');
+    actions.className = 'chat-msg-actions';
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'chat-msg-del-btn';
+    delBtn.title = 'Mesajı sil (Shift+Tık: onaysız sil)';
+    delBtn.setAttribute('aria-label', 'Mesajı sil');
+    delBtn.innerHTML = ICONS.trash;
+    delBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      requestDeleteMessage(msg, e.shiftKey);
+    });
+    actions.appendChild(delBtn);
+    row.appendChild(actions);
+  }
+
   if (msg.from && msg.from !== state.selfId) {
     row.addEventListener('contextmenu', (e) => {
       const m = state.members.get(msg.from) || { id: msg.from, name: msg.name, avatar: msg.avatar };
