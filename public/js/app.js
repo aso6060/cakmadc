@@ -1,6 +1,6 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=21';
-import { WebRTCMesh } from './webrtc.js?v=21';
-import { MusicPlayer } from './music-player.js?v=21';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=22';
+import { WebRTCMesh } from './webrtc.js?v=22';
+import { MusicPlayer } from './music-player.js?v=22';
 
 const ICONS = {
   micOn: `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"/><path d="M19 10v2a7 7 0 0 1-14 0v-2"/><line x1="12" y1="19" x2="12" y2="23"/></svg>`,
@@ -15,6 +15,7 @@ const ICONS = {
   miniMicOff: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="1" y1="1" x2="23" y2="23"/><path d="M9 9v3a3 3 0 0 0 5.12 2.12"/></svg>`,
   miniDeaf: `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><line x1="1" y1="1" x2="23" y2="23"/><path d="M3 18v-6a9 9 0 0 1 14.3-7.3"/></svg>`,
   trash: `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/><path d="M9 6V4a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2"/></svg>`,
+  moreDots: `<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="12" cy="5" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="12" cy="19" r="2"/></svg>`,
 };
 
 const STORAGE_PROFILE = 'sesegel_profile_v1';
@@ -428,6 +429,11 @@ const state = {
   ctxHighlightEl: null,
   groupCtxTarget: null,
   streamCtxTargetPeer: null,
+  msgCtxTarget: null,
+  pinnedMessages: [],
+  savedMessages: [],
+  replyingTo: null,
+  emojiPickerTargetMsgId: null,
   inviteModalServerId: null,
   newGroupIconData: '',
   recordingPttKey: false,
@@ -447,6 +453,15 @@ const els = {
   sCtxVolSlider: $('sctx-vol-slider'), sCtxMuteBtn: $('sctx-mute-btn'),
   sCtxResetBtn: $('sctx-reset-btn'), sCtxBoostBtn: $('sctx-boost-btn'),
   sCtxFsBtn: $('sctx-fullscreen-btn'), sCtxLeaveBtn: $('sctx-leave-btn'),
+  mCtxMenu: $('msg-ctx-menu'), mCtxQuickReacts: $('msg-ctx-quick-reacts'), mCtxReactMore: $('m-ctx-react-more'),
+  mCtxReply: $('m-ctx-reply'), mCtxPin: $('m-ctx-pin'), mCtxSave: $('m-ctx-save'),
+  mCtxCopy: $('m-ctx-copy'), mCtxDelete: $('m-ctx-delete'),
+  btnOpenSaved: $('btn-open-saved-messages'), savedCountBadge: $('saved-count-badge'),
+  savedModal: $('saved-messages-modal'), closeSavedModal: $('close-saved-modal'), savedList: $('saved-messages-list'),
+  btnOpenPins: $('btn-open-pins'), pinsCountBadge: $('pins-count-badge'),
+  pinnedPopover: $('pinned-popover'), closePinsPopover: $('close-pins-popover'), pinnedList: $('pinned-messages-list'),
+  chatReplyBar: $('chat-reply-bar'), chatReplyAuthor: $('chat-reply-author'),
+  chatReplySnippet: $('chat-reply-snippet'), chatReplyCancel: $('chat-reply-cancel'),
   tb: $('desktop-titlebar'), tbMin: $('tb-min'), tbMax: $('tb-max'), tbClose: $('tb-close'),
   reconnectingView: $('reconnecting-view'), reconnectTitle: $('reconnect-title'), reconnectSub: $('reconnect-sub'),
   lobbyView: $('lobby-view'), lobbyAvPrev: $('lobby-avatar-preview'), lobbyAvIn: $('lobby-avatar-input'),
@@ -989,13 +1004,283 @@ function closeAllContextMenus() {
   state.ctxTargetPeer = null;
   state.groupCtxTarget = null;
   state.streamCtxTargetPeer = null;
+  state.msgCtxTarget = null;
   els.ctxMenu.classList.add('hidden');
   els.gCtxMenu.classList.add('hidden');
   els.sCtxMenu.classList.add('hidden');
+  els.mCtxMenu.classList.add('hidden');
   if (els.sCtxMenu.parentElement !== document.body) {
     document.body.appendChild(els.sCtxMenu);
   }
   clearCtxHighlight();
+}
+
+function isMessageSaved(messageId) {
+  return Boolean(messageId && state.savedMessages.some((s) => s.messageId === messageId));
+}
+
+function openMessageContextMenu(e, msg, highlightEl = null) {
+  if (!msg || !msg.id) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeAllContextMenus();
+  closeEmojiPicker();
+  els.pinnedPopover.classList.add('hidden');
+
+  state.msgCtxTarget = msg;
+  if (highlightEl) {
+    state.ctxHighlightEl = highlightEl;
+    highlightEl.classList.add('ctx-target-active');
+  }
+
+  els.mCtxPin.textContent = msg.pinned ? '📌 Sabitlemeyi Kaldır' : '📌 Mesajı Sabitle';
+  els.mCtxSave.textContent = isMessageSaved(msg.id) ? '🔖 Kaydedilenlerden Çıkar' : '🔖 Mesajı Kaydet';
+  els.mCtxDelete.classList.toggle('hidden', !canDeleteMessage(msg));
+
+  els.mCtxMenu.classList.remove('hidden');
+  replayCtxAnimation(els.mCtxMenu);
+  const menuW = 232;
+  const menuH = canDeleteMessage(msg) ? 268 : 228;
+  const anchorRect = e.currentTarget?.getBoundingClientRect ? e.currentTarget.getBoundingClientRect() : null;
+  const rawX = e.clientX || (anchorRect ? anchorRect.left - menuW + 26 : 200);
+  const rawY = e.clientY || (anchorRect ? anchorRect.bottom + 4 : 200);
+  const x = Math.min(Math.max(8, rawX - (anchorRect && e.type === 'click' ? menuW - 28 : 0)), window.innerWidth - menuW - 8);
+  const y = Math.min(Math.max(8, rawY), window.innerHeight - menuH - 8);
+  els.mCtxMenu.style.left = `${x}px`;
+  els.mCtxMenu.style.top = `${y}px`;
+}
+
+function startReplyingTo(msg) {
+  if (!msg || !msg.id) return;
+  state.replyingTo = {
+    id: msg.id,
+    name: msg.name || 'Üye',
+    text: msg.text || (msg.attachment ? `📎 ${msg.attachment.name || 'Dosya'}` : ''),
+  };
+  els.chatReplyAuthor.textContent = state.replyingTo.name;
+  els.chatReplySnippet.textContent = state.replyingTo.text.slice(0, 120);
+  els.chatReplyBar.classList.remove('hidden');
+  els.chatIn.focus();
+}
+
+function clearReplyTarget() {
+  state.replyingTo = null;
+  els.chatReplyBar.classList.add('hidden');
+}
+
+function copyMessageContent(msg) {
+  if (!msg) return;
+  const content = (msg.text || '').trim() || (msg.attachment ? resolveAttachmentUrl(msg.attachment.url) || msg.attachment.name || '' : '');
+  if (!content) {
+    showToast('Kopyalanacak metin bulunamadı', 'error');
+    return;
+  }
+  navigator.clipboard?.writeText(content).then(
+    () => showToast('Mesaj kopyalandı', 'success'),
+    () => showToast('Panoya kopyalanamadı', 'error')
+  );
+}
+
+function renderPinsUI() {
+  const count = state.pinnedMessages.length;
+  els.pinsCountBadge.textContent = String(count);
+  els.pinsCountBadge.classList.toggle('hidden', count === 0);
+  els.btnOpenPins.classList.toggle('has-pins', count > 0);
+
+  if (count === 0) {
+    els.pinnedList.innerHTML = '<div class="pinned-empty">Bu kanalda henüz sabitlenmiş mesaj yok. Bir mesajın üzerindeki ⋮ menüsünden sabitleyebilirsin.</div>';
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const m of state.pinnedMessages) {
+    const card = document.createElement('div');
+    card.className = 'pinned-item-card';
+    const top = document.createElement('div');
+    top.className = 'pinned-item-top';
+    const author = document.createElement('div');
+    author.className = 'pinned-item-author';
+    const av = document.createElement('div');
+    av.className = 'avatar-circle avatar-xs';
+    const liveMember = m.from ? (state.members.get(m.from) || state.registeredMembers.get(m.from)) : null;
+    renderAvatar(av, m.name, liveMember?.avatar || m.avatar || '');
+    const nm = document.createElement('span');
+    nm.className = 'pinned-item-name';
+    nm.textContent = m.name;
+    const dt = document.createElement('span');
+    dt.className = 'pinned-item-date';
+    dt.textContent = formatMessageTimestamp(m.ts).label;
+    author.append(av, nm, dt);
+
+    const unpinBtn = document.createElement('button');
+    unpinBtn.type = 'button';
+    unpinBtn.className = 'icon-btn-tiny danger';
+    unpinBtn.title = 'Sabitlemeyi kaldır';
+    unpinBtn.textContent = '×';
+    unpinBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      wsSend({ type: 'pin-message', messageId: m.id });
+    });
+    top.append(author, unpinBtn);
+    card.appendChild(top);
+
+    const txt = document.createElement('div');
+    txt.className = 'pinned-item-text';
+    txt.textContent = m.text || (m.attachment ? `📎 ${m.attachment.name || 'Dosya'}` : '');
+    card.appendChild(txt);
+
+    card.addEventListener('click', () => {
+      els.pinnedPopover.classList.add('hidden');
+      jumpToMessage(state.groupId, state.activeTextChannelId, m.id);
+    });
+    frag.appendChild(card);
+  }
+  els.pinnedList.replaceChildren(frag);
+}
+
+function formatFullDateTr(ts) {
+  if (!ts) return '';
+  const d = new Date(ts);
+  return d.toLocaleDateString('tr-TR', { day: '2-digit', month: 'short', year: 'numeric' }) +
+    ' ' + d.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' });
+}
+
+function renderSavedMessagesUI() {
+  const count = state.savedMessages.length;
+  els.savedCountBadge.textContent = String(count);
+  els.savedCountBadge.classList.toggle('hidden', count === 0);
+
+  if (count === 0) {
+    els.savedList.innerHTML = '<div class="saved-empty">Henüz kaydedilmiş mesajın yok.<br/>Herhangi bir mesajın üzerindeki <strong>⋮</strong> menüsünden <strong>Mesajı Kaydet</strong> seçeneğine tıklayarak buraya ekleyebilirsin.</div>';
+    return;
+  }
+
+  const frag = document.createDocumentFragment();
+  for (const item of state.savedMessages) {
+    const card = document.createElement('div');
+    card.className = 'saved-msg-card';
+
+    const top = document.createElement('div');
+    top.className = 'saved-msg-top';
+    const loc = document.createElement('span');
+    loc.className = 'saved-msg-loc';
+    loc.textContent = `${item.serverName}  •  #${item.channelName}`;
+    loc.title = `${item.serverName} / #${item.channelName}`;
+
+    const rmBtn = document.createElement('button');
+    rmBtn.type = 'button';
+    rmBtn.className = 'icon-btn-tiny danger';
+    rmBtn.title = 'Kaydedilenlerden çıkar';
+    rmBtn.textContent = '×';
+    rmBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      wsSend({ type: 'unsave-message', messageId: item.messageId });
+    });
+    top.append(loc, rmBtn);
+
+    const authorRow = document.createElement('div');
+    authorRow.className = 'saved-msg-author-row';
+    const av = document.createElement('div');
+    av.className = 'avatar-circle avatar-xs';
+    const liveMember = item.authorId ? (state.members.get(item.authorId) || state.registeredMembers.get(item.authorId)) : null;
+    renderAvatar(av, item.authorName, liveMember?.avatar || item.authorAvatar || '');
+    const nm = document.createElement('span');
+    nm.className = 'saved-msg-author-name';
+    nm.textContent = item.authorName;
+    authorRow.append(av, nm);
+
+    card.append(top, authorRow);
+
+    if (item.text) {
+      const txt = document.createElement('div');
+      txt.className = 'saved-msg-text';
+      txt.textContent = item.text;
+      card.appendChild(txt);
+    }
+    if (item.hasAttachment) {
+      const attBadge = document.createElement('div');
+      attBadge.className = 'saved-msg-att';
+      attBadge.textContent = `📎 ${item.attachmentName || 'Dosya eki'}`;
+      card.appendChild(attBadge);
+    }
+
+    const dates = document.createElement('div');
+    dates.className = 'saved-msg-dates';
+    dates.innerHTML = `<span>Mesaj: ${escapeHtml(formatFullDateTr(item.messageTs))}</span><span>Kaydedildi: ${escapeHtml(formatFullDateTr(item.savedAt))}</span>`;
+    card.appendChild(dates);
+
+    card.addEventListener('click', () => {
+      closeSavedMessagesModal();
+      jumpToMessage(item.serverId, item.channelId, item.messageId);
+    });
+    frag.appendChild(card);
+  }
+  els.savedList.replaceChildren(frag);
+}
+
+function openSavedMessagesModal() {
+  closeAllContextMenus();
+  els.pinnedPopover.classList.add('hidden');
+  els.btnOpenSaved.classList.add('active');
+  els.savedModal.classList.remove('hidden');
+  renderSavedMessagesUI();
+  wsSend({ type: 'list-saved-messages' });
+}
+
+function closeSavedMessagesModal() {
+  els.savedModal.classList.add('hidden');
+  els.btnOpenSaved.classList.remove('active');
+}
+
+function focusMessageInChat(messageId) {
+  if (!messageId) return false;
+  const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
+  let target = null;
+  for (const r of rows) {
+    if (r.dataset.msgId === messageId) { target = r; break; }
+  }
+  if (!target) return false;
+  requestAnimationFrame(() => {
+    target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    target.classList.remove('chat-msg-highlight');
+    void target.offsetWidth;
+    target.classList.add('chat-msg-highlight');
+  });
+  return true;
+}
+
+function jumpToMessage(serverId, channelId, messageId) {
+  if (!messageId) return;
+  const targetSrv = serverId || state.groupId;
+  const targetCh = channelId || state.activeTextChannelId || 'genel';
+  if (targetSrv === state.groupId && targetCh === state.activeTextChannelId && focusMessageInChat(messageId)) {
+    return;
+  }
+  wsSend({ type: 'jump-to-message', serverId: targetSrv, channelId: targetCh, messageId });
+}
+
+function scrollChatToBottom() {
+  if (!els.chatMsgs) return;
+  els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+  requestAnimationFrame(() => {
+    if (els.chatMsgs) els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+    requestAnimationFrame(() => {
+      if (els.chatMsgs) els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+    });
+  });
+}
+
+function refreshChatAvatars() {
+  const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-from-id]');
+  for (const row of rows) {
+    const uid = row.dataset.fromId;
+    if (!uid) continue;
+    const member = state.members.get(uid) || state.registeredMembers.get(uid);
+    if (!member || !member.avatar) continue;
+    const av = row.querySelector(':scope > .avatar-circle');
+    if (av && !av.querySelector('img')) {
+      renderAvatar(av, member.name, member.avatar);
+    }
+  }
 }
 
 function getStreamAudioPref(peer) {
@@ -1085,6 +1370,7 @@ function emptyPcBackup() {
     lastServerId: null,
     lastTextChannelId: null,
     serverOrder: [],
+    savedMessages: [],
     servers: [],
     removedServerIds: [],
     messagesByChannel: {},
@@ -1101,6 +1387,7 @@ function normalizePcBackup(d) {
     lastServerId: typeof d.lastServerId === 'string' ? d.lastServerId : null,
     lastTextChannelId: typeof d.lastTextChannelId === 'string' ? d.lastTextChannelId : null,
     serverOrder: Array.isArray(d.serverOrder) ? d.serverOrder.filter((id) => typeof id === 'string' && id.length > 0) : [],
+    savedMessages: Array.isArray(d.savedMessages) ? d.savedMessages : [],
     servers: Array.isArray(d.servers) ? d.servers : [],
     removedServerIds: Array.isArray(d.removedServerIds) ? d.removedServerIds : [],
     messagesByChannel: d.messagesByChannel && typeof d.messagesByChannel === 'object' ? d.messagesByChannel : {},
@@ -1258,6 +1545,7 @@ function savePcBackupNow() {
       lastServerId: state.groupId || prev.lastServerId || null,
       lastTextChannelId: state.activeTextChannelId || prev.lastTextChannelId || null,
       serverOrder: savedServerOrder.length > 0 ? savedServerOrder : (prev.serverOrder || []),
+      savedMessages: Array.isArray(state.savedMessages) && state.savedMessages.length > 0 ? state.savedMessages : (prev.savedMessages || []),
       servers: Array.from(nextMap.values()),
       removedServerIds: Array.from(removedSet).slice(-100),
       messagesByChannel: msgsByCh,
@@ -1298,6 +1586,7 @@ async function tryRestoreFromPcBackup(force = false) {
         avatar: profile.avatar || bk.profileAvatar || '',
         servers: serversToRestore,
         messagesByChannel: bk.messagesByChannel || {},
+        savedMessages: bk.savedMessages || [],
         lastServerId: bk.lastServerId || state.groupId || null,
         lastChannelId: bk.lastTextChannelId || state.activeTextChannelId || null,
       }),
@@ -2875,10 +3164,16 @@ function openWs() {
       for (const rm of msg.registeredMembers || []) {
         state.registeredMembers.set(rm.id, { ...rm });
       }
+      state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
+      if (Array.isArray(msg.savedMessages)) state.savedMessages = msg.savedMessages;
+      clearReplyTarget();
+      els.pinnedPopover.classList.add('hidden');
+
+      showScreen('server');
 
       const nextChatKey = `${state.groupId}:${state.activeTextChannelId}`;
       const isSameChannelReconnect =
-        state.chatKey === nextChatKey && state.seenMsgIds.size > 0 && Array.isArray(msg.missedMessages);
+        !msg.jumpMessageId && state.chatKey === nextChatKey && state.seenMsgIds.size > 0 && Array.isArray(msg.missedMessages);
 
       if (isSameChannelReconnect) {
         for (const item of msg.missedMessages) {
@@ -2894,13 +3189,19 @@ function openWs() {
         state.loadingOlderHistory = false;
         const initial = Array.isArray(msg.chatHistory) ? msg.chatHistory : [];
         state.chatMessages = initial.slice();
-        renderChatHistory();
+        renderChatHistory(Boolean(msg.jumpMessageId));
       }
 
-      showScreen('server');
       syncProfileUI(false);
       updateControlsUI();
       renderAll();
+      renderPinsUI();
+      renderSavedMessagesUI();
+      if (msg.jumpMessageId) {
+        focusMessageInChat(msg.jumpMessageId);
+      } else if (!isSameChannelReconnect) {
+        scrollChatToBottom();
+      }
       schedulePcBackupSave(true);
 
       // Eğer ağ kopup geri geldiyse (sunucu voiceState=null iken istemcide aktif ses vardı), önceki ses kanalına geri dön
@@ -2916,6 +3217,7 @@ function openWs() {
         state.registeredMembers.set(rm.id, { ...rm });
       }
       renderRightOnline();
+      refreshChatAvatars();
       schedulePcBackupSave();
     } else if (msg.type === 'registered-member-removed') {
       if (msg.serverId !== state.groupId) return;
@@ -2933,8 +3235,14 @@ function openWs() {
       state.latestSeq = msg.latestSeq ?? null;
       state.hasMoreHistory = Boolean(msg.hasMoreHistory);
       state.loadingOlderHistory = false;
+      state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
+      clearReplyTarget();
+      els.pinnedPopover.classList.add('hidden');
       renderTextChannels();
-      renderChatHistory();
+      renderPinsUI();
+      renderChatHistory(Boolean(msg.jumpMessageId));
+      if (msg.jumpMessageId) focusMessageInChat(msg.jumpMessageId);
+      else scrollChatToBottom();
       schedulePcBackupSave();
     } else if (msg.type === 'invites-list' || msg.type === 'invite-created') {
       if (msg.type === 'invite-created' && msg.invite?.code) {
@@ -3230,6 +3538,51 @@ function openWs() {
       if (msg.from !== state.selfId) audioEngine.playSound('chat');
     } else if (msg.type === 'message-deleted') {
       handleMessageDeleted(msg.messageId, msg.serverId, msg.channelId);
+      if (Array.isArray(msg.pinnedMessages) && msg.serverId === state.groupId && msg.channelId === state.activeTextChannelId) {
+        state.pinnedMessages = msg.pinnedMessages;
+        renderPinsUI();
+      }
+    } else if (msg.type === 'message-reactions-updated') {
+      if (msg.serverId !== state.groupId || msg.channelId !== state.activeTextChannelId) return;
+      const targetMsg = state.chatMessages.find((m) => m.id === msg.messageId);
+      if (targetMsg) targetMsg.reactions = Array.isArray(msg.reactions) ? msg.reactions : [];
+      const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
+      for (const row of rows) {
+        if (row.dataset.msgId === msg.messageId) {
+          renderMessageReactions(row, targetMsg || { id: msg.messageId, reactions: msg.reactions || [] });
+          break;
+        }
+      }
+    } else if (msg.type === 'message-pin-updated') {
+      if (msg.serverId !== state.groupId || msg.channelId !== state.activeTextChannelId) return;
+      state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
+      const targetMsg = state.chatMessages.find((m) => m.id === msg.messageId);
+      if (targetMsg) targetMsg.pinned = Boolean(msg.pinned);
+      const rows = els.chatMsgs.querySelectorAll('.chat-msg[data-msg-id]');
+      for (const row of rows) {
+        if (row.dataset.msgId === msg.messageId) {
+          row.classList.toggle('chat-msg-pinned', Boolean(msg.pinned));
+          const head = row.querySelector('.chat-msg-head');
+          const existingBadge = head?.querySelector('.chat-pin-badge');
+          if (msg.pinned && head && !existingBadge) {
+            const pb = document.createElement('span');
+            pb.className = 'chat-pin-badge';
+            pb.textContent = '📌 Sabitlendi';
+            head.appendChild(pb);
+          } else if (!msg.pinned && existingBadge) {
+            existingBadge.remove();
+          }
+          break;
+        }
+      }
+      renderPinsUI();
+      showToast(msg.pinned ? 'Mesaj kanala sabitlendi' : 'Mesaj sabitlemesi kaldırıldı', 'success');
+    } else if (msg.type === 'saved-messages-updated') {
+      state.savedMessages = Array.isArray(msg.savedMessages) ? msg.savedMessages : [];
+      renderSavedMessagesUI();
+      schedulePcBackupSave(true);
+      if (msg.action === 'saved') showToast('Mesaj kaydedilenlere eklendi', 'success');
+      else if (msg.action === 'unsaved') showToast('Mesaj kaydedilenlerden çıkarıldı');
     }
   };
 
@@ -3733,6 +4086,13 @@ function recordRecentEmoji(emoji) {
 }
 
 function insertEmojiIntoChat(emoji) {
+  if (state.emojiPickerTargetMsgId) {
+    const mid = state.emojiPickerTargetMsgId;
+    recordRecentEmoji(emoji);
+    closeEmojiPicker();
+    wsSend({ type: 'toggle-reaction', messageId: mid, emoji });
+    return;
+  }
   const input = els.chatIn;
   if (!input) return;
   const start = typeof input.selectionStart === 'number' ? input.selectionStart : input.value.length;
@@ -3830,13 +4190,17 @@ function renderEmojiGrid() {
   els.emojiGridWrap.scrollTop = 0;
 }
 
-function toggleEmojiPicker(forceState = null) {
+function toggleEmojiPicker(forceState = null, reactionTargetMsgId = null) {
   const isHidden = els.emojiPicker.classList.contains('hidden');
   const nextOpen = forceState !== null ? Boolean(forceState) : isHidden;
+  state.emojiPickerTargetMsgId = nextOpen ? reactionTargetMsgId : null;
   els.emojiPicker.classList.toggle('hidden', !nextOpen);
-  els.chatEmojiBtn.classList.toggle('active', nextOpen);
+  els.chatEmojiBtn.classList.toggle('active', nextOpen && !reactionTargetMsgId);
   if (nextOpen) {
     closeAllContextMenus();
+    els.emojiSearchIn.placeholder = reactionTargetMsgId
+      ? 'Tepki emojisi ara (ör. gül, kalp, ateş)...'
+      : 'Emoji ara (ör. gül, kalp, ateş, oyun)...';
     renderEmojiCategoryBar();
     renderEmojiGrid();
     els.emojiSearchIn.focus();
@@ -3844,6 +4208,7 @@ function toggleEmojiPicker(forceState = null) {
 }
 
 function closeEmojiPicker() {
+  state.emojiPickerTargetMsgId = null;
   if (!els.emojiPicker.classList.contains('hidden')) {
     els.emojiPicker.classList.add('hidden');
     els.chatEmojiBtn.classList.remove('active');
@@ -3882,10 +4247,12 @@ async function uploadAndSendFile(file) {
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.ok) throw new Error(data?.error || 'Yükleme başarısız');
     const caption = els.chatIn.value.trim();
+    const replyToId = state.replyingTo?.id || null;
     wsSend({
       type: 'chat',
       channelId: state.activeTextChannelId || 'genel',
       text: caption,
+      replyToId,
       attachment: {
         id: data.id,
         url: data.url,
@@ -3896,6 +4263,7 @@ async function uploadAndSendFile(file) {
       },
     });
     if (caption) els.chatIn.value = '';
+    clearReplyTarget();
     audioEngine.playSound('click');
   } catch (err) {
     showToast(err?.message || 'Dosya yüklenemedi', 'error');
@@ -4065,20 +4433,81 @@ function handleMessageDeleted(messageId, serverId, channelId) {
   schedulePcBackupSave(true);
 }
 
+function renderMessageReactions(row, msg) {
+  const body = row.querySelector('.chat-msg-body');
+  if (!body) return;
+  let wrap = body.querySelector('.chat-reactions');
+  const list = Array.isArray(msg?.reactions) ? msg.reactions : [];
+  if (list.length === 0) {
+    if (wrap) wrap.remove();
+    return;
+  }
+  if (!wrap) {
+    wrap = document.createElement('div');
+    wrap.className = 'chat-reactions';
+    body.appendChild(wrap);
+  }
+  const frag = document.createDocumentFragment();
+  for (const r of list) {
+    const users = Array.isArray(r.users) ? r.users : [];
+    const mine = users.includes(state.selfId);
+    const pill = document.createElement('button');
+    pill.type = 'button';
+    pill.className = `chat-react-pill${mine ? ' reacted' : ''}`;
+    pill.title = mine ? 'Tepkini kaldır' : 'Tepki ekle';
+    pill.innerHTML = `<span>${escapeHtml(r.emoji)}</span><span class="chat-react-count">${r.count || users.length}</span>`;
+    pill.addEventListener('click', (e) => {
+      e.stopPropagation();
+      wsSend({ type: 'toggle-reaction', messageId: msg.id, emoji: r.emoji });
+    });
+    frag.appendChild(pill);
+  }
+  wrap.replaceChildren(frag);
+}
+
 function buildChatRow(msg, isLive = false) {
   const row = document.createElement('div');
-  row.className = isLive ? 'chat-msg chat-msg-new' : 'chat-msg';
+  row.className = `chat-msg${isLive ? ' chat-msg-new' : ''}${msg.pinned ? ' chat-msg-pinned' : ''}`;
   if (msg.id) row.dataset.msgId = msg.id;
+  if (msg.from) row.dataset.fromId = msg.from;
   row.dataset.dayKey = getDayKey(msg.ts);
+
   const av = document.createElement('div');
   av.className = 'avatar-circle avatar-sm';
-  const liveMember = msg.from ? state.members.get(msg.from) : null;
-  renderAvatar(av, msg.name, msg.avatar || liveMember?.avatar || '');
+  // Check BOTH online members AND offline registeredMembers so offline user's avatar never disappears!
+  const liveMember = msg.from ? (state.members.get(msg.from) || state.registeredMembers.get(msg.from)) : null;
+  renderAvatar(av, msg.name, liveMember?.avatar || msg.avatar || '');
+
   const body = document.createElement('div');
   body.className = 'chat-msg-body';
+
+  if (msg.replyTo) {
+    const quote = document.createElement('div');
+    quote.className = `chat-reply-quote${msg.replyTo.deleted ? ' deleted' : ''}`;
+    const snippet = msg.replyTo.text || (msg.replyTo.attachmentName ? `📎 ${msg.replyTo.attachmentName}` : '');
+    quote.innerHTML = `<span>↩</span><span class="chat-reply-quote-author">${escapeHtml(msg.replyTo.name || 'Üye')}</span><span class="chat-reply-quote-text">${escapeHtml(snippet)}</span>`;
+    if (!msg.replyTo.deleted && msg.replyTo.id) {
+      quote.title = 'Yanıtlanan mesaja git';
+      quote.addEventListener('click', (e) => {
+        e.stopPropagation();
+        jumpToMessage(state.groupId, state.activeTextChannelId, msg.replyTo.id);
+      });
+    }
+    body.appendChild(quote);
+  }
+
   const { label: timeLabel, full: timeFull } = formatMessageTimestamp(msg.ts);
-  const textHtml = msg.text ? `<div class="chat-msg-text">${linkify(msg.text)}</div>` : '';
-  body.innerHTML = `<div class="chat-msg-head"><span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span></div>${textHtml}`;
+  const head = document.createElement('div');
+  head.className = 'chat-msg-head';
+  head.innerHTML = `<span class="chat-msg-name">${escapeHtml(msg.name)}</span><span class="chat-msg-time" title="${escapeHtml(timeFull)}">${escapeHtml(timeLabel)}</span>${msg.pinned ? '<span class="chat-pin-badge">📌 Sabitlendi</span>' : ''}`;
+  body.appendChild(head);
+
+  if (msg.text) {
+    const textEl = document.createElement('div');
+    textEl.className = 'chat-msg-text';
+    textEl.innerHTML = linkify(msg.text);
+    body.appendChild(textEl);
+  }
 
   if (msg.attachment && msg.attachment.url) {
     const att = msg.attachment;
@@ -4092,6 +4521,10 @@ function buildChatRow(msg, isLive = false) {
         img.alt = att.name || 'Resim';
         img.loading = 'lazy';
         img.decoding = 'async';
+        img.addEventListener('load', () => {
+          const nearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 360;
+          if (nearBottom) els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+        });
         img.addEventListener('click', () => openLightbox(fullUrl, att.name, dlUrl));
         body.appendChild(img);
       } else {
@@ -4117,34 +4550,45 @@ function buildChatRow(msg, isLive = false) {
   }
 
   row.append(av, body);
+  renderMessageReactions(row, msg);
 
-  if (canDeleteMessage(msg)) {
+  if (msg.id) {
     const actions = document.createElement('div');
     actions.className = 'chat-msg-actions';
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'chat-msg-del-btn';
-    delBtn.title = 'Mesajı sil (Shift+Tık: onaysız sil)';
-    delBtn.setAttribute('aria-label', 'Mesajı sil');
-    delBtn.innerHTML = ICONS.trash;
-    delBtn.addEventListener('click', (e) => {
+    const moreBtn = document.createElement('button');
+    moreBtn.type = 'button';
+    moreBtn.className = 'chat-msg-more-btn';
+    moreBtn.title = 'Mesaj seçenekleri (Tepki, Yanıtla, Sabitle, Kaydet, Kopyala...)';
+    moreBtn.setAttribute('aria-label', 'Mesaj seçenekleri');
+    moreBtn.innerHTML = ICONS.moreDots;
+    moreBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      requestDeleteMessage(msg, e.shiftKey);
+      openMessageContextMenu(e, msg, row);
     });
-    actions.appendChild(delBtn);
+    actions.appendChild(moreBtn);
     row.appendChild(actions);
+
+    // Double-click left mouse button on message directly starts replying!
+    row.addEventListener('dblclick', (e) => {
+      if (e.button !== 0) return;
+      if (e.target.closest('a, button, img, .chat-react-pill, .chat-reply-quote, .chat-msg-actions')) return;
+      window.getSelection?.()?.removeAllRanges?.();
+      startReplyingTo(msg);
+    });
   }
 
   if (msg.from && msg.from !== state.selfId) {
     row.addEventListener('contextmenu', (e) => {
-      const m = state.members.get(msg.from) || { id: msg.from, name: msg.name, avatar: msg.avatar };
+      const m = state.members.get(msg.from) || state.registeredMembers.get(msg.from) || { id: msg.from, name: msg.name, avatar: msg.avatar };
       openUserContextMenu(e, m, row);
     });
+  } else if (msg.id) {
+    row.addEventListener('contextmenu', (e) => openMessageContextMenu(e, msg, row));
   }
   return row;
 }
 
-function renderChatHistory() {
+function renderChatHistory(skipAutoScroll = false) {
   els.chatMsgs.innerHTML = '';
   state.seenMsgIds.clear();
   if (!state.chatMessages || state.chatMessages.length === 0) {
@@ -4176,7 +4620,7 @@ function renderChatHistory() {
   }
   els.chatMsgs.appendChild(frag);
   updateHistoryTopMarker();
-  els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
+  if (!skipAutoScroll) scrollChatToBottom();
 }
 
 function prependOlderMessages(olderList, hasMore, newOldestSeq) {
@@ -5048,13 +5492,72 @@ function bindEvents() {
       els.chatIn.value = '';
       return;
     }
-    wsSend({ type: 'chat', channelId: state.activeTextChannelId || 'genel', text: t });
+    const replyToId = state.replyingTo?.id || null;
+    wsSend({ type: 'chat', channelId: state.activeTextChannelId || 'genel', text: t, replyToId });
     els.chatIn.value = '';
+    clearReplyTarget();
+  });
+
+  els.chatReplyCancel.addEventListener('click', clearReplyTarget);
+  els.btnOpenSaved.addEventListener('click', openSavedMessagesModal);
+  els.closeSavedModal.addEventListener('click', closeSavedMessagesModal);
+  els.savedModal.addEventListener('click', (e) => { if (e.target === els.savedModal) closeSavedMessagesModal(); });
+
+  els.btnOpenPins.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeAllContextMenus();
+    closeEmojiPicker();
+    els.pinnedPopover.classList.toggle('hidden');
+    if (!els.pinnedPopover.classList.contains('hidden')) renderPinsUI();
+  });
+  els.closePinsPopover.addEventListener('click', () => els.pinnedPopover.classList.add('hidden'));
+
+  // 3-dot message action menu handlers
+  els.mCtxQuickReacts.addEventListener('click', (e) => {
+    const btn = e.target.closest('.quick-react-btn[data-emoji]');
+    if (!btn) return;
+    const msg = state.msgCtxTarget;
+    const emoji = btn.dataset.emoji;
+    closeAllContextMenus();
+    if (msg && emoji) wsSend({ type: 'toggle-reaction', messageId: msg.id, emoji });
+  });
+  els.mCtxReactMore.addEventListener('click', (e) => {
+    e.stopPropagation();
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (msg) toggleEmojiPicker(true, msg.id);
+  });
+  els.mCtxReply.addEventListener('click', () => {
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (msg) startReplyingTo(msg);
+  });
+  els.mCtxPin.addEventListener('click', () => {
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (msg) wsSend({ type: 'pin-message', messageId: msg.id });
+  });
+  els.mCtxSave.addEventListener('click', () => {
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (!msg) return;
+    if (isMessageSaved(msg.id)) wsSend({ type: 'unsave-message', messageId: msg.id });
+    else wsSend({ type: 'save-message', messageId: msg.id });
+  });
+  els.mCtxCopy.addEventListener('click', () => {
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (msg) copyMessageContent(msg);
+  });
+  els.mCtxDelete.addEventListener('click', (e) => {
+    const msg = state.msgCtxTarget;
+    closeAllContextMenus();
+    if (msg) requestDeleteMessage(msg, e.shiftKey);
   });
 
   els.chatEmojiBtn.addEventListener('click', (e) => {
     e.stopPropagation();
-    toggleEmojiPicker();
+    toggleEmojiPicker(null, null);
   });
   els.emojiSearchIn.addEventListener('input', renderEmojiGrid);
   els.emojiSearchIn.addEventListener('keydown', (e) => {
@@ -5117,11 +5620,14 @@ function bindEvents() {
     if (ok) wsSend({ type: 'kick-member', targetUserId: target.id });
   });
   window.addEventListener('pointerdown', (e) => {
-    if (!e.target.closest('#user-ctx-menu') && !e.target.closest('#group-ctx-menu') && !e.target.closest('#stream-ctx-menu')) {
+    if (!e.target.closest('#user-ctx-menu') && !e.target.closest('#group-ctx-menu') && !e.target.closest('#stream-ctx-menu') && !e.target.closest('#msg-ctx-menu')) {
       closeAllContextMenus();
     }
-    if (!e.target.closest('#emoji-picker') && !e.target.closest('#chat-emoji-btn')) {
+    if (!e.target.closest('#emoji-picker') && !e.target.closest('#chat-emoji-btn') && !e.target.closest('#m-ctx-react-more')) {
       closeEmojiPicker();
+    }
+    if (!e.target.closest('#pinned-popover') && !e.target.closest('#btn-open-pins')) {
+      els.pinnedPopover.classList.add('hidden');
     }
   });
 
@@ -5166,14 +5672,17 @@ function bindEvents() {
     }
     if (e.key === 'Escape') {
       if (!els.emojiPicker.classList.contains('hidden')) { closeEmojiPicker(); els.chatIn.focus(); return; }
+      if (!els.pinnedPopover.classList.contains('hidden')) { els.pinnedPopover.classList.add('hidden'); return; }
+      if (!els.savedModal.classList.contains('hidden')) { closeSavedMessagesModal(); return; }
       if (!els.musicSearchPanel.classList.contains('hidden')) { els.musicSearchPanel.classList.add('hidden'); return; }
       if (!els.confirmModal.classList.contains('hidden')) { closeConfirmModal(false); return; }
       if (!els.cropModal.classList.contains('hidden')) { closeImageCropper(null); return; }
       if (!els.lightbox.classList.contains('hidden')) { closeLightbox(); return; }
-      if (!els.ctxMenu.classList.contains('hidden') || !els.gCtxMenu.classList.contains('hidden') || !els.sCtxMenu.classList.contains('hidden')) { closeAllContextMenus(); return; }
+      if (!els.ctxMenu.classList.contains('hidden') || !els.gCtxMenu.classList.contains('hidden') || !els.sCtxMenu.classList.contains('hidden') || !els.mCtxMenu.classList.contains('hidden')) { closeAllContextMenus(); return; }
       if (!els.inviteModal.classList.contains('hidden')) { closeInviteModal(); return; }
       if (!els.groupModal.classList.contains('hidden')) { closeGroupModal(); return; }
       if (!els.modal.classList.contains('hidden')) { closeSettingsModal(); return; }
+      if (state.replyingTo) { clearReplyTarget(); return; }
     }
     if (!state.connectedServer || isTauri) return;
     const tag = e.target?.tagName;

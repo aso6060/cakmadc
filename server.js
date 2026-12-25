@@ -362,6 +362,7 @@ function createSeseGelServer(options = {}) {
       avatar: req.body?.avatar,
       servers: req.body?.servers,
       messagesByChannel: req.body?.messagesByChannel,
+      savedMessages: req.body?.savedMessages,
       lastServerId: req.body?.lastServerId || null,
       lastChannelId: req.body?.lastChannelId || null,
     });
@@ -516,7 +517,7 @@ function createSeseGelServer(options = {}) {
       }
     };
 
-    const enterServerRoom = (serverId, requestedTextChId = null, lastSeq = 0, muted = null, deafened = null) => {
+    const enterServerRoom = (serverId, requestedTextChId = null, lastSeq = 0, muted = null, deafened = null, jumpMessageId = null) => {
       if (!selfUser || !selfConn) return false;
       const userServers = store.getUserServers(selfUser.id);
       const targetSrvMeta = userServers.find((s) => s.id === serverId);
@@ -542,16 +543,29 @@ function createSeseGelServer(options = {}) {
       const auth = store.canAccessChannel(serverId, selfUser.id, activeTextCh.id, PERM_VIEW_HISTORY);
       let history = { messages: [], hasMore: false, oldestSeq: null, latestSeq: null };
       let missedMessages = null;
+      let resolvedJumpId = null;
       if (auth.ok) {
-        if (Number(lastSeq) > 0) {
-          missedMessages = store.getMissedMessages(serverId, activeTextCh.id, Number(lastSeq), 200);
+        if (jumpMessageId) {
+          const around = store.getMessagesAround(serverId, activeTextCh.id, jumpMessageId);
+          if (around.ok) {
+            history = around;
+            resolvedJumpId = around.targetId;
+          } else {
+            history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
+          }
+        } else {
+          if (Number(lastSeq) > 0) {
+            missedMessages = store.getMissedMessages(serverId, activeTextCh.id, Number(lastSeq), 200);
+          }
+          history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
         }
-        history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
       }
 
       const onlineMembers = getOnlineServerMembers(serverId);
       const registeredMembers = getRegisteredServerMembers(serverId);
       const voiceSrv = selfConn.voiceServerId ? store.getServer(selfConn.voiceServerId) : null;
+      const pinnedMessages = auth.ok ? store.getPinnedMessages(serverId, activeTextCh.id) : [];
+      const savedMessages = store.getSavedMessages(selfUser.id);
 
       sendJson(ws, {
         type: 'server-snapshot',
@@ -580,6 +594,9 @@ function createSeseGelServer(options = {}) {
         oldestSeq: history.oldestSeq,
         latestSeq: history.latestSeq,
         missedMessages,
+        pinnedMessages,
+        savedMessages,
+        jumpMessageId: resolvedJumpId,
         musicBots: music.getServerBots(serverId),
         serverNow: Date.now(),
         maxPeersPerChannel: MAX_PEERS_PER_CHANNEL,
@@ -773,6 +790,56 @@ function createSeseGelServer(options = {}) {
           const list = store.getUserServers(selfUser.id);
           if (list.length > 0) enterServerRoom(list[0].id, null, 0);
           else sendNoServers('Artık bu sunucunun üyesi değilsin.');
+        }
+        return;
+      }
+
+      if (data.type === 'list-saved-messages') {
+        sendJson(ws, { type: 'saved-messages-updated', savedMessages: store.getSavedMessages(selfUser.id) });
+        return;
+      }
+
+      if (data.type === 'unsave-message') {
+        const messageId = sanitizeId(data.messageId);
+        if (!messageId) return;
+        const res = store.unsaveMessageForUser(selfUser.id, messageId);
+        if (res.ok) {
+          sendJson(ws, { type: 'saved-messages-updated', savedMessages: res.savedMessages, action: 'unsaved', messageId });
+        }
+        return;
+      }
+
+      if (data.type === 'jump-to-message') {
+        const targetSid = sanitizeId(data.serverId) || selfConn.viewServerId;
+        const targetCh = sanitizeId(data.channelId) || 'genel';
+        const targetMsgId = sanitizeId(data.messageId);
+        if (!targetSid || !targetMsgId) return;
+        const auth = store.canAccessChannel(targetSid, selfUser.id, targetCh, PERM_VIEW_HISTORY);
+        if (!auth.ok || auth.channel.type !== 'text') {
+          sendJson(ws, { type: 'error', message: 'Bu sunucuya veya kanala erişimin yok.' });
+          return;
+        }
+        const around = store.getMessagesAround(targetSid, targetCh, targetMsgId);
+        if (!around.ok) {
+          sendJson(ws, { type: 'error', message: around.error || 'Mesaj bulunamadı veya silinmiş.' });
+          return;
+        }
+        if (selfConn.viewServerId !== targetSid) {
+          enterServerRoom(targetSid, targetCh, 0, null, null, targetMsgId);
+        } else {
+          selfConn.viewTextChannelId = targetCh;
+          store.setUserLastLocation(selfUser.id, targetSid, targetCh);
+          sendJson(ws, {
+            type: 'text-channel-opened',
+            serverId: targetSid,
+            channelId: targetCh,
+            chatHistory: around.messages,
+            hasMoreHistory: around.hasMore,
+            oldestSeq: around.oldestSeq,
+            latestSeq: around.latestSeq,
+            pinnedMessages: store.getPinnedMessages(targetSid, targetCh),
+            jumpMessageId: around.targetId,
+          });
         }
         return;
       }
@@ -1101,6 +1168,7 @@ function createSeseGelServer(options = {}) {
           hasMoreHistory: page.hasMore,
           oldestSeq: page.oldestSeq,
           latestSeq: page.latestSeq,
+          pinnedMessages: store.getPinnedMessages(currentServerId, chId),
         });
       } else if (data.type === 'list-invites') {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
@@ -1228,6 +1296,7 @@ function createSeseGelServer(options = {}) {
         const attId = data.attachment && typeof data.attachment.id === 'string' && /^[a-f0-9]{8,24}$/.test(data.attachment.id)
           ? data.attachment.id
           : null;
+        const replyToId = sanitizeId(data.replyToId) || null;
         if (!text && !attId) return;
         try {
           const saved = store.createMessage({
@@ -1238,12 +1307,72 @@ function createSeseGelServer(options = {}) {
             authorAvatar: selfUser.avatar,
             text,
             attachmentId: attId,
+            replyToId,
             ts: Date.now(),
           });
           if (saved) broadcastRoom(currentServerId, { type: 'chat', serverId: currentServerId, ...saved }, null, true);
         } catch {
           sendJson(ws, { type: 'error', message: 'Mesaj veritabanına kaydedilemedi.' });
         }
+      } else if (data.type === 'toggle-reaction') {
+        if (!checkRateLimit(`react:${selfUser.id}`, 25, 5_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı tepki ekliyorsun.' });
+          return;
+        }
+        const messageId = sanitizeId(data.messageId);
+        const emoji = typeof data.emoji === 'string' ? data.emoji.trim().slice(0, 24) : '';
+        if (!messageId || !emoji) return;
+        const res = store.toggleReaction(currentServerId, messageId, selfUser.id, emoji);
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Tepki eklenemedi.' });
+          return;
+        }
+        broadcastRoom(
+          currentServerId,
+          {
+            type: 'message-reactions-updated',
+            serverId: currentServerId,
+            channelId: res.channelId,
+            messageId: res.messageId,
+            reactions: res.reactions,
+          },
+          null,
+          true
+        );
+      } else if (data.type === 'pin-message') {
+        if (!checkRateLimit(`pin:${selfUser.id}`, 12, 5_000)) {
+          sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı sabitleme işlemi yapıyorsun.' });
+          return;
+        }
+        const messageId = sanitizeId(data.messageId);
+        if (!messageId) return;
+        const res = store.togglePinMessage(currentServerId, messageId, selfUser.id);
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Mesaj sabitlenemedi.' });
+          return;
+        }
+        broadcastRoom(
+          currentServerId,
+          {
+            type: 'message-pin-updated',
+            serverId: currentServerId,
+            channelId: res.channelId,
+            messageId: res.messageId,
+            pinned: res.pinned,
+            pinnedMessages: res.pinnedMessages,
+          },
+          null,
+          true
+        );
+      } else if (data.type === 'save-message') {
+        const messageId = sanitizeId(data.messageId);
+        if (!messageId) return;
+        const res = store.saveMessageForUser(selfUser.id, currentServerId, messageId);
+        if (!res.ok) {
+          sendJson(ws, { type: 'error', message: res.error || 'Mesaj kaydedilemedi.' });
+          return;
+        }
+        sendJson(ws, { type: 'saved-messages-updated', savedMessages: res.savedMessages, action: 'saved', messageId });
       } else if (data.type === 'delete-message') {
         if (!checkRateLimit(`delmsg:${selfUser.id}`, 15, 5_000)) {
           sendJson(ws, { type: 'error', code: 'RATE_LIMITED', message: 'Çok hızlı silme işlemi yapıyorsun.' });
@@ -1259,10 +1388,17 @@ function createSeseGelServer(options = {}) {
           }
           broadcastRoom(
             currentServerId,
-            { type: 'message-deleted', serverId: currentServerId, channelId: res.channelId, messageId: res.id },
+            {
+              type: 'message-deleted',
+              serverId: currentServerId,
+              channelId: res.channelId,
+              messageId: res.id,
+              pinnedMessages: res.wasPinned ? store.getPinnedMessages(currentServerId, res.channelId) : undefined,
+            },
             null,
             true
           );
+          sendJson(ws, { type: 'saved-messages-updated', savedMessages: store.getSavedMessages(selfUser.id) });
         } catch {
           sendJson(ws, { type: 'error', message: 'Mesaj silinirken hata oluştu.' });
         }

@@ -190,6 +190,58 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 4,
+    name: 'rich_messages_reactions_pins_bookmarks',
+    up(db) {
+      const mCols = new Set(db.prepare('PRAGMA table_info(messages)').all().map((c) => c.name));
+      if (!mCols.has('reply_to_id')) db.exec('ALTER TABLE messages ADD COLUMN reply_to_id TEXT;');
+      if (!mCols.has('pinned')) db.exec('ALTER TABLE messages ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;');
+      if (!mCols.has('pinned_at')) db.exec('ALTER TABLE messages ADD COLUMN pinned_at INTEGER;');
+      if (!mCols.has('pinned_by')) db.exec('ALTER TABLE messages ADD COLUMN pinned_by TEXT;');
+
+      db.exec(`
+        CREATE INDEX IF NOT EXISTS idx_messages_pinned
+          ON messages(server_id, channel_id, pinned, pinned_at DESC);
+
+        CREATE TABLE IF NOT EXISTS message_reactions (
+          message_id TEXT NOT NULL,
+          server_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          user_id TEXT NOT NULL,
+          emoji TEXT NOT NULL,
+          created_at INTEGER NOT NULL,
+          PRIMARY KEY (message_id, user_id, emoji),
+          FOREIGN KEY (message_id) REFERENCES messages(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_reactions_msg
+          ON message_reactions(message_id);
+
+        CREATE TABLE IF NOT EXISTS saved_messages (
+          user_id TEXT NOT NULL,
+          message_id TEXT NOT NULL,
+          server_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          server_name TEXT NOT NULL DEFAULT '',
+          channel_name TEXT NOT NULL DEFAULT '',
+          author_id TEXT NOT NULL DEFAULT '',
+          author_name TEXT NOT NULL DEFAULT '',
+          author_avatar TEXT NOT NULL DEFAULT '',
+          text_preview TEXT NOT NULL DEFAULT '',
+          has_attachment INTEGER NOT NULL DEFAULT 0,
+          attachment_name TEXT NOT NULL DEFAULT '',
+          message_ts INTEGER NOT NULL,
+          saved_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, message_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+
+        CREATE INDEX IF NOT EXISTS idx_saved_user
+          ON saved_messages(user_id, saved_at DESC);
+      `);
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
@@ -314,36 +366,158 @@ function createDatabase(options = {}) {
     revokeInvite: db.prepare('UPDATE invites SET revoked = 1 WHERE server_id = ? AND code = ?'),
 
     insertMessage: db.prepare(`
-      INSERT INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO messages (id, server_id, channel_id, user_id, author_name, author_avatar, text, created_at, reply_to_id)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `),
     getMessageById: db.prepare(`
-      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
-             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
-      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id WHERE m.id = ?
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
+      WHERE m.id = ?
     `),
     getRecentMessages: db.prepare(`
-      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
-             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
-      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ?
       ORDER BY m.seq DESC LIMIT ?
     `),
     getOlderMessages: db.prepare(`
-      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
-             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
-      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.seq < ?
       ORDER BY m.seq DESC LIMIT ?
     `),
     getMissedMessages: db.prepare(`
-      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name, m.author_avatar, m.text, m.created_at,
-             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url
-      FROM messages m LEFT JOIN attachments a ON a.message_id = m.id
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
       WHERE m.server_id = ? AND m.channel_id = ? AND m.seq > ?
       ORDER BY m.seq ASC LIMIT ?
     `),
+    getMessagesFromSeq: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
+      WHERE m.server_id = ? AND m.channel_id = ? AND m.seq >= ?
+      ORDER BY m.seq ASC LIMIT ?
+    `),
+    getMessagesUpToSeq: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
+      WHERE m.server_id = ? AND m.channel_id = ? AND m.seq <= ?
+      ORDER BY m.seq DESC LIMIT ?
+    `),
+    getPinnedMessages: db.prepare(`
+      SELECT m.seq, m.id, m.server_id, m.channel_id, m.user_id, m.author_name,
+             COALESCE(NULLIF(u.avatar, ''), m.author_avatar, '') AS author_avatar,
+             m.text, m.created_at, m.reply_to_id, m.pinned, m.pinned_at, m.pinned_by,
+             a.id AS att_id, a.name AS att_name, a.mime AS att_mime, a.size AS att_size, a.is_image AS att_is_image, a.url AS att_url,
+             rm.id AS r_id, rm.user_id AS r_user_id, rm.author_name AS r_author_name, rm.text AS r_text,
+             ra.name AS r_att_name
+      FROM messages m
+      LEFT JOIN users u ON u.id = m.user_id
+      LEFT JOIN attachments a ON a.message_id = m.id
+      LEFT JOIN messages rm ON rm.id = m.reply_to_id
+      LEFT JOIN attachments ra ON ra.message_id = rm.id
+      WHERE m.server_id = ? AND m.channel_id = ? AND m.pinned = 1
+      ORDER BY m.pinned_at DESC, m.seq DESC LIMIT 50
+    `),
     hasOlderThan: db.prepare('SELECT 1 AS yes FROM messages WHERE server_id = ? AND channel_id = ? AND seq < ? LIMIT 1'),
+    setMessagePinned: db.prepare('UPDATE messages SET pinned = ?, pinned_at = ?, pinned_by = ? WHERE id = ? AND server_id = ?'),
+
+    getMessageReactions: db.prepare(`
+      SELECT message_id, user_id, emoji, created_at
+      FROM message_reactions WHERE message_id = ?
+      ORDER BY created_at ASC
+    `),
+    hasUserReaction: db.prepare('SELECT 1 AS yes FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?'),
+    countDistinctReactions: db.prepare('SELECT COUNT(DISTINCT emoji) AS c FROM message_reactions WHERE message_id = ?'),
+    insertReaction: db.prepare(`
+      INSERT OR IGNORE INTO message_reactions (message_id, server_id, channel_id, user_id, emoji, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `),
+    deleteReaction: db.prepare('DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?'),
+
+    upsertSavedMessage: db.prepare(`
+      INSERT INTO saved_messages (
+        user_id, message_id, server_id, channel_id, server_name, channel_name,
+        author_id, author_name, author_avatar, text_preview, has_attachment, attachment_name, message_ts, saved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, message_id) DO UPDATE SET
+        saved_at = excluded.saved_at,
+        server_name = excluded.server_name,
+        channel_name = excluded.channel_name,
+        author_avatar = excluded.author_avatar,
+        text_preview = excluded.text_preview
+    `),
+    deleteSavedMessage: db.prepare('DELETE FROM saved_messages WHERE user_id = ? AND message_id = ?'),
+    deleteSavedByMessageId: db.prepare('DELETE FROM saved_messages WHERE message_id = ?'),
+    getSavedMessages: db.prepare(`
+      SELECT sm.user_id, sm.message_id, sm.server_id, sm.channel_id,
+             COALESCE(NULLIF(s.name, ''), sm.server_name) AS server_name,
+             COALESCE(NULLIF(c.name, ''), sm.channel_name) AS channel_name,
+             sm.author_id,
+             COALESCE(NULLIF(u.name, ''), sm.author_name) AS author_name,
+             COALESCE(NULLIF(u.avatar, ''), sm.author_avatar, '') AS author_avatar,
+             sm.text_preview, sm.has_attachment, sm.attachment_name, sm.message_ts, sm.saved_at
+      FROM saved_messages sm
+      LEFT JOIN users u ON u.id = sm.author_id
+      LEFT JOIN servers s ON s.id = sm.server_id
+      LEFT JOIN channels c ON c.server_id = sm.server_id AND c.id = sm.channel_id
+      WHERE sm.user_id = ?
+      ORDER BY sm.saved_at DESC LIMIT 200
+    `),
 
     insertAttachment: db.prepare(`
       INSERT INTO attachments (id, message_id, server_id, uploader_id, name, mime, size, is_image, url, disk_path, created_at)
@@ -363,6 +537,43 @@ function createDatabase(options = {}) {
     `),
   };
 
+  function groupReactions(rows) {
+    const map = new Map();
+    for (const r of rows) {
+      if (!map.has(r.emoji)) map.set(r.emoji, { emoji: r.emoji, users: [] });
+      map.get(r.emoji).users.push(r.user_id);
+    }
+    return Array.from(map.values()).map((x) => ({ emoji: x.emoji, users: x.users, count: x.users.length }));
+  }
+
+  function attachReactions(messages) {
+    if (!messages || messages.length === 0) return messages;
+    const byId = new Map();
+    const ids = [];
+    for (const m of messages) {
+      m.reactions = [];
+      if (m.id && !byId.has(m.id)) {
+        byId.set(m.id, m);
+        ids.push(m.id);
+      }
+    }
+    if (ids.length === 0) return messages;
+    const placeholders = ids.map(() => '?').join(',');
+    const rows = db
+      .prepare(`SELECT message_id, user_id, emoji FROM message_reactions WHERE message_id IN (${placeholders}) ORDER BY created_at ASC`)
+      .all(...ids);
+    const grouped = new Map();
+    for (const r of rows) {
+      if (!grouped.has(r.message_id)) grouped.set(r.message_id, []);
+      grouped.get(r.message_id).push(r);
+    }
+    for (const [mid, list] of grouped.entries()) {
+      const m = byId.get(mid);
+      if (m) m.reactions = groupReactions(list);
+    }
+    return messages;
+  }
+
   function rowToMessage(r) {
     const out = {
       seq: r.seq,
@@ -373,7 +584,32 @@ function createDatabase(options = {}) {
       avatar: r.author_avatar || '',
       text: r.text || '',
       ts: r.created_at,
+      pinned: Boolean(r.pinned),
+      pinnedAt: r.pinned_at || null,
+      pinnedBy: r.pinned_by || null,
+      reactions: [],
     };
+    if (r.reply_to_id) {
+      if (r.r_id) {
+        out.replyTo = {
+          id: r.r_id,
+          from: r.r_user_id,
+          name: r.r_author_name,
+          text: String(r.r_text || '').slice(0, 140),
+          attachmentName: r.r_att_name || '',
+          deleted: false,
+        };
+      } else {
+        out.replyTo = {
+          id: r.reply_to_id,
+          from: '',
+          name: 'Silinmiş mesaj',
+          text: 'Orijinal mesaj silindi',
+          attachmentName: '',
+          deleted: true,
+        };
+      }
+    }
     if (r.att_id) {
       out.attachment = {
         id: r.att_id,
@@ -622,11 +858,18 @@ function createDatabase(options = {}) {
     return { ok: true, server: srv, alreadyMember: Boolean(already) };
   }
 
-  function createMessage({ id, serverId, channelId = DEFAULT_TEXT_CHANNEL, userId, authorName, authorAvatar, text, attachmentId = null, ts = Date.now() }) {
+  function createMessage({ id, serverId, channelId = DEFAULT_TEXT_CHANNEL, userId, authorName, authorAvatar, text, attachmentId = null, replyToId = null, ts = Date.now() }) {
     const msgId = id || crypto.randomBytes(6).toString('hex');
+    let validReplyId = null;
+    if (replyToId) {
+      const target = stmts.getMessageById.get(replyToId);
+      if (target && target.server_id === serverId && target.channel_id === channelId) {
+        validReplyId = target.id;
+      }
+    }
     db.exec('BEGIN');
     try {
-      stmts.insertMessage.run(msgId, serverId, channelId, userId, authorName, authorAvatar || '', text || '', ts);
+      stmts.insertMessage.run(msgId, serverId, channelId, userId, authorName, authorAvatar || '', text || '', ts, validReplyId);
       if (attachmentId) stmts.linkAttachmentToMessage.run(msgId, serverId, attachmentId);
       db.exec('COMMIT');
     } catch (err) {
@@ -634,7 +877,8 @@ function createDatabase(options = {}) {
       throw err;
     }
     const row = stmts.getMessageById.get(msgId);
-    return row ? rowToMessage(row) : null;
+    if (!row) return null;
+    return attachReactions([rowToMessage(row)])[0];
   }
 
   function deleteMessage(serverId, messageId, requesterId) {
@@ -657,6 +901,7 @@ function createDatabase(options = {}) {
     const atts = stmts.getMessageAttachments.all(messageId);
     db.exec('BEGIN');
     try {
+      stmts.deleteSavedByMessageId.run(messageId);
       stmts.deleteMessageAttachments.run(messageId);
       const res = stmts.deleteMessageById.run(messageId, serverId);
       db.exec('COMMIT');
@@ -670,13 +915,13 @@ function createDatabase(options = {}) {
         try { fs.unlinkSync(a.disk_path); } catch {}
       }
     }
-    return { ok: true, id: row.id, channelId: row.channel_id };
+    return { ok: true, id: row.id, channelId: row.channel_id, wasPinned: Boolean(row.pinned) };
   }
 
   function getRecentMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, limit = 50) {
     const lim = Math.max(1, Math.min(100, Number(limit) || 50));
     const rows = stmts.getRecentMessages.all(serverId, channelId, lim);
-    const messages = rows.reverse().map(rowToMessage);
+    const messages = attachReactions(rows.reverse().map(rowToMessage));
     const oldestSeq = messages.length > 0 ? messages[0].seq : null;
     const latestSeq = messages.length > 0 ? messages[messages.length - 1].seq : null;
     const hasMore = oldestSeq !== null ? Boolean(stmts.hasOlderThan.get(serverId, channelId, oldestSeq)) : false;
@@ -686,7 +931,7 @@ function createDatabase(options = {}) {
   function getOlderMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, beforeSeq, limit = 50) {
     const lim = Math.max(1, Math.min(100, Number(limit) || 50));
     const rows = stmts.getOlderMessages.all(serverId, channelId, Number(beforeSeq) || 0, lim);
-    const messages = rows.reverse().map(rowToMessage);
+    const messages = attachReactions(rows.reverse().map(rowToMessage));
     const oldestSeq = messages.length > 0 ? messages[0].seq : null;
     const hasMore = oldestSeq !== null ? Boolean(stmts.hasOlderThan.get(serverId, channelId, oldestSeq)) : false;
     return { messages, hasMore, oldestSeq };
@@ -694,7 +939,120 @@ function createDatabase(options = {}) {
 
   function getMissedMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL, afterSeq, limit = 100) {
     const lim = Math.max(1, Math.min(200, Number(limit) || 100));
-    return stmts.getMissedMessages.all(serverId, channelId, Number(afterSeq) || 0, lim).map(rowToMessage);
+    return attachReactions(stmts.getMissedMessages.all(serverId, channelId, Number(afterSeq) || 0, lim).map(rowToMessage));
+  }
+
+  function getMessagesAround(serverId, channelId, messageId, beforeCount = 25, afterCount = 75) {
+    const target = stmts.getMessageById.get(messageId);
+    if (!target || target.server_id !== serverId || target.channel_id !== channelId) {
+      return { ok: false, error: 'Mesaj bulunamadı veya silinmiş.' };
+    }
+    const beforeRows = stmts.getMessagesUpToSeq.all(serverId, channelId, target.seq, Math.max(1, beforeCount + 1)).reverse();
+    const afterRows = stmts.getMissedMessages.all(serverId, channelId, target.seq, Math.max(1, afterCount));
+    const messages = attachReactions([...beforeRows, ...afterRows].map(rowToMessage));
+    const oldestSeq = messages.length > 0 ? messages[0].seq : null;
+    const latestSeq = messages.length > 0 ? messages[messages.length - 1].seq : null;
+    const hasMore = oldestSeq !== null ? Boolean(stmts.hasOlderThan.get(serverId, channelId, oldestSeq)) : false;
+    return { ok: true, messages, hasMore, oldestSeq, latestSeq, targetId: target.id };
+  }
+
+  function toggleReaction(serverId, messageId, userId, rawEmoji) {
+    const emoji = String(rawEmoji || '').trim().slice(0, 24);
+    if (!serverId || !messageId || !userId || !emoji) {
+      return { ok: false, error: 'Geçersiz tepki.' };
+    }
+    const mem = stmts.getMembership.get(serverId, userId);
+    if (!mem) return { ok: false, error: 'Bu sunucuda yetkin yok.' };
+    const row = stmts.getMessageById.get(messageId);
+    if (!row || row.server_id !== serverId) return { ok: false, error: 'Mesaj bulunamadı.' };
+
+    const exists = stmts.hasUserReaction.get(messageId, userId, emoji);
+    if (exists) {
+      stmts.deleteReaction.run(messageId, userId, emoji);
+    } else {
+      const distinct = stmts.countDistinctReactions.get(messageId)?.c || 0;
+      const emojiExists = db.prepare('SELECT 1 FROM message_reactions WHERE message_id = ? AND emoji = ? LIMIT 1').get(messageId, emoji);
+      if (!emojiExists && distinct >= 20) {
+        return { ok: false, error: 'Bir mesaja en fazla 20 farklı tepki eklenebilir.' };
+      }
+      stmts.insertReaction.run(messageId, serverId, row.channel_id, userId, emoji, Date.now());
+    }
+    const reactions = groupReactions(stmts.getMessageReactions.all(messageId));
+    return { ok: true, messageId, channelId: row.channel_id, reactions };
+  }
+
+  function getPinnedMessages(serverId, channelId = DEFAULT_TEXT_CHANNEL) {
+    const rows = stmts.getPinnedMessages.all(serverId, channelId);
+    return attachReactions(rows.map(rowToMessage));
+  }
+
+  function togglePinMessage(serverId, messageId, userId) {
+    if (!serverId || !messageId || !userId) return { ok: false, error: 'Geçersiz mesaj.' };
+    const mem = stmts.getMembership.get(serverId, userId);
+    if (!mem) return { ok: false, error: 'Bu sunucuda yetkin yok.' };
+    const row = stmts.getMessageById.get(messageId);
+    if (!row || row.server_id !== serverId) return { ok: false, error: 'Mesaj bulunamadı.' };
+
+    const nextPinned = row.pinned ? 0 : 1;
+    stmts.setMessagePinned.run(nextPinned, nextPinned ? Date.now() : null, nextPinned ? userId : null, messageId, serverId);
+    return {
+      ok: true,
+      messageId,
+      channelId: row.channel_id,
+      pinned: Boolean(nextPinned),
+      pinnedMessages: getPinnedMessages(serverId, row.channel_id),
+    };
+  }
+
+  function getSavedMessages(userId) {
+    return stmts.getSavedMessages.all(userId).map((r) => ({
+      messageId: r.message_id,
+      serverId: r.server_id,
+      channelId: r.channel_id,
+      serverName: r.server_name || 'Sunucu',
+      channelName: r.channel_name || r.channel_id || 'genel',
+      authorId: r.author_id || '',
+      authorName: r.author_name || 'Üye',
+      authorAvatar: r.author_avatar || '',
+      text: r.text_preview || '',
+      hasAttachment: Boolean(r.has_attachment),
+      attachmentName: r.attachment_name || '',
+      messageTs: r.message_ts,
+      savedAt: r.saved_at,
+    }));
+  }
+
+  function saveMessageForUser(userId, serverId, messageId) {
+    if (!userId || !serverId || !messageId) return { ok: false, error: 'Geçersiz mesaj.' };
+    const mem = stmts.getMembership.get(serverId, userId);
+    if (!mem) return { ok: false, error: 'Bu sunucuda yetkin yok.' };
+    const row = stmts.getMessageById.get(messageId);
+    if (!row || row.server_id !== serverId) return { ok: false, error: 'Mesaj bulunamadı.' };
+    const srv = stmts.getServer.get(serverId);
+    const ch = stmts.getChannel.get(serverId, row.channel_id);
+    stmts.upsertSavedMessage.run(
+      userId,
+      row.id,
+      serverId,
+      row.channel_id,
+      srv ? srv.name : 'Sunucu',
+      ch ? ch.name : row.channel_id,
+      row.user_id || '',
+      row.author_name || 'Üye',
+      row.author_avatar || '',
+      String(row.text || '').slice(0, 500),
+      row.att_id ? 1 : 0,
+      row.att_name || '',
+      row.created_at,
+      Date.now()
+    );
+    return { ok: true, savedMessages: getSavedMessages(userId) };
+  }
+
+  function unsaveMessageForUser(userId, messageId) {
+    if (!userId || !messageId) return { ok: false, error: 'Geçersiz mesaj.' };
+    stmts.deleteSavedMessage.run(userId, messageId);
+    return { ok: true, savedMessages: getSavedMessages(userId) };
   }
 
   function saveAttachmentRecord({ id, serverId, uploaderId, name, mime, size, isImage, url, diskPath }) {
@@ -712,7 +1070,7 @@ function createDatabase(options = {}) {
     return inv;
   }
 
-  function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {}, lastServerId = null, lastChannelId = null }) {
+  function restoreClientBackup({ userId, sessionToken, name, avatar, servers = [], messagesByChannel = {}, savedMessages = [], lastServerId = null, lastChannelId = null }) {
     if (!userId || !sessionToken || !/^u_[a-f0-9]{8,32}$/.test(userId) || String(sessionToken).length < 16) {
       return { ok: false, error: 'Geçersiz yedek verisi.' };
     }
@@ -828,6 +1186,28 @@ function createDatabase(options = {}) {
         stmts.updateUserLastLoc.run(cleanLastSrv, cleanLastCh || DEFAULT_TEXT_CHANNEL, now, userId);
       }
 
+      if (Array.isArray(savedMessages) && savedMessages.length > 0) {
+        for (const sm of savedMessages.slice(0, 200)) {
+          if (!sm || !sm.messageId || !sm.serverId || !sm.channelId) continue;
+          stmts.upsertSavedMessage.run(
+            userId,
+            String(sm.messageId).slice(0, 48),
+            String(sm.serverId).slice(0, 48),
+            String(sm.channelId).slice(0, 32),
+            String(sm.serverName || 'Sunucu').slice(0, 40),
+            String(sm.channelName || sm.channelId || 'genel').slice(0, 40),
+            String(sm.authorId || '').slice(0, 48),
+            String(sm.authorName || 'Üye').slice(0, 24),
+            typeof sm.authorAvatar === 'string' && sm.authorAvatar.startsWith('data:image/') && sm.authorAvatar.length <= 140 * 1024 ? sm.authorAvatar : '',
+            String(sm.text || '').slice(0, 500),
+            sm.hasAttachment ? 1 : 0,
+            String(sm.attachmentName || '').slice(0, 120),
+            Number(sm.messageTs) || now,
+            Number(sm.savedAt) || now
+          );
+        }
+      }
+
       db.exec('COMMIT');
       return { ok: true, restoredServers, servers: getUserServers(userId) };
     } catch {
@@ -877,6 +1257,13 @@ function createDatabase(options = {}) {
     getRecentMessages,
     getOlderMessages,
     getMissedMessages,
+    getMessagesAround,
+    toggleReaction,
+    getPinnedMessages,
+    togglePinMessage,
+    getSavedMessages,
+    saveMessageForUser,
+    unsaveMessageForUser,
     saveAttachmentRecord,
     findActiveInvite,
     restoreClientBackup,

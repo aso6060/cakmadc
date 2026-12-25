@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>ÇakmaDC</title>
   <link rel="icon" type="image/svg+xml" href="/logo.svg?v=13" />
-  <link rel="stylesheet" href="/css/style.css?v=21" />
+  <link rel="stylesheet" href="/css/style.css?v=22" />
 </head>
 <body>
   <div id="desktop-titlebar" class="desktop-titlebar hidden" data-tauri-drag-region>
@@ -41,6 +41,23 @@
     </div>
     <button type="button" id="ctx-watch-btn" class="ctx-action-btn accent hidden">🔴 Yayını İzle</button>
     <button type="button" id="ctx-kick-btn" class="ctx-action-btn danger hidden">Sunucudan At</button>
+  </div>
+
+  <div id="msg-ctx-menu" class="ctx-menu msg-ctx-menu hidden" role="menu">
+    <div id="msg-ctx-quick-reacts" class="msg-ctx-quick-reacts">
+      <button type="button" class="quick-react-btn" data-emoji="👍" title="Beğen">👍</button>
+      <button type="button" class="quick-react-btn" data-emoji="❤️" title="Kalp">❤️</button>
+      <button type="button" class="quick-react-btn" data-emoji="😂" title="Gül">😂</button>
+      <button type="button" class="quick-react-btn" data-emoji="😮" title="Şaşır">😮</button>
+      <button type="button" class="quick-react-btn" data-emoji="🔥" title="Ateş">🔥</button>
+      <button type="button" id="m-ctx-react-more" class="quick-react-btn quick-react-more" title="Tüm emojilerden tepki ekle">+</button>
+    </div>
+    <div class="ctx-divider"></div>
+    <button type="button" id="m-ctx-reply" class="ctx-action-btn">↩ Yanıtla</button>
+    <button type="button" id="m-ctx-pin" class="ctx-action-btn">📌 Mesajı Sabitle</button>
+    <button type="button" id="m-ctx-save" class="ctx-action-btn">🔖 Mesajı Kaydet</button>
+    <button type="button" id="m-ctx-copy" class="ctx-action-btn">📋 Mesajı Kopyala</button>
+    <button type="button" id="m-ctx-delete" class="ctx-action-btn danger hidden">🗑 Mesajı Sil</button>
   </div>
 
   <div id="group-ctx-menu" class="ctx-menu hidden" role="menu">
@@ -141,6 +158,12 @@
         <button type="button" id="btn-open-group-modal" class="rail-item rail-add" title="Yeni Grup Kur veya Linkle Katıl">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
         </button>
+        <div class="rail-bottom">
+          <button type="button" id="btn-open-saved-messages" class="rail-item rail-saved-btn" title="Kaydedilen Mesajlar">
+            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>
+            <span id="saved-count-badge" class="rail-badge hidden">0</span>
+          </button>
+        </div>
       </nav>
 
       <aside class="server-sidebar">
@@ -228,11 +251,22 @@
             <span id="active-voice-pill" class="active-voice-pill hidden"></span>
           </div>
           <div class="header-right">
+            <button type="button" id="btn-open-pins" class="icon-btn pin-header-btn" title="Sabitlenen Mesajlar">
+              <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 17v5"/><path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/></svg>
+              <span id="pins-count-badge" class="header-badge hidden">0</span>
+            </button>
             <button type="button" id="copy-invite-btn" class="btn btn-invite btn-sm">Davet Et</button>
             <div id="ping-pill" class="ping-pill good">
               <span class="signal-bars"><i></i><i></i><i></i></span>
               <span id="ping-text">-- ms</span>
             </div>
+          </div>
+          <div id="pinned-popover" class="pinned-popover hidden" role="dialog" aria-label="Sabitlenen Mesajlar">
+            <div class="pinned-popover-head">
+              <strong>📌 Sabitlenen Mesajlar</strong>
+              <button type="button" id="close-pins-popover" class="icon-btn-tiny">&times;</button>
+            </div>
+            <div id="pinned-messages-list" class="pinned-messages-list"></div>
           </div>
         </header>
 
@@ -323,6 +357,15 @@
           <div id="music-search-list" class="music-search-list"></div>
         </div>
 
+        <div id="chat-reply-bar" class="chat-reply-bar hidden">
+          <div class="chat-reply-bar-left">
+            <span class="chat-reply-bar-label">↩ Yanıtlanıyor:</span>
+            <strong id="chat-reply-author"></strong>
+            <span id="chat-reply-snippet" class="chat-reply-snippet"></span>
+          </div>
+          <button type="button" id="chat-reply-cancel" class="icon-btn-tiny" title="Yanıtlamayı iptal et">&times;</button>
+        </div>
+
         <form id="chat-form" class="chat-form">
           <div id="emoji-picker" class="emoji-picker hidden" role="dialog" aria-label="Emoji Seçici">
             <div class="emoji-picker-top">
@@ -350,6 +393,22 @@
         <div id="online-members-list" class="online-members-list"></div>
       </aside>
     </section>
+
+    <!-- SAVED MESSAGES MODAL -->
+    <div id="saved-messages-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+      <div class="modal-card saved-modal-card">
+        <div class="modal-header">
+          <div class="saved-modal-title-wrap">
+            <h2>🔖 Kaydedilen Mesajlar</h2>
+            <span class="muted-small">Bir mesaja tıklayarak doğrudan o sunucuya, kanala ve tarihe gidebilirsin.</span>
+          </div>
+          <button type="button" id="close-saved-modal" class="icon-btn-sm">&times;</button>
+        </div>
+        <div class="modal-body saved-modal-body">
+          <div id="saved-messages-list" class="saved-messages-list"></div>
+        </div>
+      </div>
+    </div>
 
     <!-- IMAGE CROP MODAL -->
     <div id="crop-modal" class="modal-backdrop crop-backdrop hidden" role="dialog" aria-modal="true">
@@ -803,6 +862,6 @@
     </div>
   </div>
 
-  <script type="module" src="/js/app.js?v=21"></script>
+  <script type="module" src="/js/app.js?v=22"></script>
 </body>
 </html>
