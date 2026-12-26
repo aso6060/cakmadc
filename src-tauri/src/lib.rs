@@ -240,6 +240,7 @@ mod win_native {
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
     const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const HIGH_PRIORITY_CLASS: u32 = 0x0000_0080;
     const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
     const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
     const PROCESS_POWER_THROTTLING: u32 = 4;
@@ -585,7 +586,7 @@ mod win_native {
         unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
     }
 
-    fn apply_handle_voice_qos(h: isize, active: bool) {
+    fn apply_handle_voice_qos(h: isize, active: bool, prio_override: Option<u32>) {
         if h == 0 { return; }
         unsafe {
             let throttle = ProcessPowerThrottlingState {
@@ -603,13 +604,17 @@ mod win_native {
                 &throttle as *const _ as *const c_void,
                 size_of::<ProcessPowerThrottlingState>() as u32,
             );
-            let prio = if active { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+            let prio = if active {
+                prio_override.unwrap_or(ABOVE_NORMAL_PRIORITY_CLASS)
+            } else {
+                NORMAL_PRIORITY_CLASS
+            };
             let _ = SetPriorityClass(h, prio);
         }
     }
 
     pub fn set_voice_tree_priority(active: bool) {
-        unsafe { apply_handle_voice_qos(GetCurrentProcess(), active); }
+        unsafe { apply_handle_voice_qos(GetCurrentProcess(), active, None); }
         let self_pid = std::process::id();
         let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
         unsafe {
@@ -647,7 +652,15 @@ mod win_native {
             if pid == self_pid { continue; }
             let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
             if h != 0 {
-                apply_handle_voice_qos(h, active);
+                let cmd = query_cmd_line(h).to_ascii_lowercase();
+                let prio_override = if cmd.contains("audio.mojom.audioservice") || cmd.contains("network.mojom.networkservice") {
+                    Some(HIGH_PRIORITY_CLASS)
+                } else if cmd.contains("--type=gpu-process") {
+                    Some(NORMAL_PRIORITY_CLASS)
+                } else {
+                    None
+                };
+                apply_handle_voice_qos(h, active, prio_override);
                 unsafe { CloseHandle(h); }
             }
         }

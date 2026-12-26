@@ -1,4 +1,4 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=31';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=32';
 import { WebRTCMesh } from './webrtc.js?v=28';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
@@ -887,7 +887,12 @@ function updatePingUI() {
     els.pingPill.classList.add('good');
     return;
   }
-  const txt = hasP2P ? `${ms} ms P2P` : `${ms} ms`;
+  const inVoiceWithOthers = Boolean(
+    state.activeChannelId &&
+    state.voiceServerId &&
+    Array.from(state.voicePeers.values()).some((m) => m.id !== state.selfId && m.channelId === state.activeChannelId)
+  );
+  const txt = hasP2P ? `${ms} ms P2P` : (inVoiceWithOthers ? `${ms} ms Relay` : `${ms} ms`);
   els.pingTxt.textContent = txt;
   els.voicePing.textContent = txt;
   els.pingPill.classList.add(ms <= 90 ? 'good' : ms <= 165 ? 'mid' : 'bad');
@@ -3520,7 +3525,8 @@ function updateRelayState() {
     }
   }
   audioEngine.setRelayTransport(needs, (buf) => {
-    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 131072) ws.send(buf);
+    // Cap TCP WS send queue at 12 KB (~350ms) so relay NEVER builds a 30-second ping/bufferbloat backlog during heavy games!
+    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 12288) ws.send(buf);
   });
   syncVideoRelaySender();
 }

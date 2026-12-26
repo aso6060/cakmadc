@@ -39,9 +39,9 @@ class CakmaCaptureProcessor extends AudioWorkletProcessor {
     super();
     this.enabled = false;
     this.sr = sampleRate || 48000;
-    this.stride = this.sr >= 40000 ? 2 : 1;
+    this.stride = this.sr >= 44000 ? 3 : (this.sr >= 28000 ? 2 : 1);
     this.targetRate = Math.round(this.sr / this.stride);
-    this.frameSamples = this.stride === 2 ? 960 : 1920; // 40ms exact frames @ 24kHz
+    this.frameSamples = Math.max(320, Math.round(this.targetRate * 0.04)); // 40ms wideband 16kHz frames (33% less TCP bandwidth!)
     this.outBuf = new Int16Array(this.frameSamples);
     this.outPos = 0;
     this.prev1 = 0;
@@ -74,7 +74,19 @@ class CakmaCaptureProcessor extends AudioWorkletProcessor {
       const a = cur < 0 ? -cur : cur;
       if (a > this.framePeak) this.framePeak = a;
 
-      if (this.stride === 2) {
+      if (this.stride === 3) {
+        // 3-tap anti-aliasing box filter before 3:1 downsample (48kHz -> 16kHz crisp wideband voice)
+        if (this.inSkip === 2) {
+          let s = 0.333333 * (this.prev2 + this.prev1 + cur);
+          if (s > 0.96 || s < -0.96) s = Math.tanh(s);
+          this.outBuf[this.outPos++] = (s * 32767) | 0;
+          this.inSkip = 0;
+        } else {
+          this.inSkip++;
+        }
+        this.prev2 = this.prev1;
+        this.prev1 = cur;
+      } else if (this.stride === 2) {
         // 3-tap [0.25, 0.5, 0.25] FIR anti-aliasing filter before 2:1 downsample -> crisp, zero buzz!
         if ((this.inSkip & 1) === 1) {
           let s = 0.25 * this.prev2 + 0.5 * this.prev1 + 0.25 * cur;
@@ -905,51 +917,104 @@ export class AudioEngine {
     }
   }
 
+  _needsWebAudioProcessing() {
+    const mode = this.settings.noiseSuppressionMode;
+    if (mode === 'ai' || mode === 'aggressive') return true;
+    if (!this.settings.vadAuto) return true;
+    if (Math.abs((Number(this.settings.inputVolume) || 100) - 100) > 1) return true;
+    return false;
+  }
+
+  _syncDirectTrackEnabled() {
+    const raw = this.rawMicStream?.getAudioTracks?.()[0];
+    if (!raw) return;
+    if (this._needsWebAudioProcessing()) {
+      raw.enabled = true;
+    } else {
+      const allow =
+        this.isTestingMic ||
+        (!this.isMuted && !this.isDeafened && (this.settings.inputMode !== 'ptt' || this.pttPressed));
+      raw.enabled = Boolean(allow);
+    }
+  }
+
   _buildInputGraph() {
     const ctx = this.ctx;
-    if (!ctx || ctx.state === 'closed') return;
+    if (!ctx || ctx.state === 'closed' || !this.rawMicStream) return;
+    if (!this.analyser) {
+      this.analyser = ctx.createAnalyser();
+      this.analyser.fftSize = 256;
+      this.analyser.smoothingTimeConstant = 0.25;
+      this._meterBuf = new Float32Array(this.analyser.fftSize);
+    }
+    if (!this.testGain) {
+      this.testGain = ctx.createGain();
+      this.testGain.gain.value = this.isTestingMic ? 0.9 : 0;
+      this.testGain.connect(ctx.destination);
+    }
+
+    // Disconnect previous source & processing chain cleanly before rewiring
+    if (this.micSource) {
+      try { this.micSource.disconnect(); } catch {}
+      this.micSource = null;
+    }
+    try { this.rnnoiseWorklet?.disconnect(); } catch {}
+    try { this.highpass?.disconnect(); } catch {}
+    try { this.lowpass?.disconnect(); } catch {}
+    try { this.compressor?.disconnect(); } catch {}
+    try { this.analyser?.disconnect(); } catch {}
+    try { this.gateGain?.disconnect(); } catch {}
+    try { this.inputGain?.disconnect(); } catch {}
+
+    this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
+    const needsProc = this._needsWebAudioProcessing();
+
+    // Direct Native WebRTC Path (Discord-style): bypasses Renderer WebAudio DSP + MediaStreamAudioDestinationNode
+    // so even 100% CPU games (Path of Exile 2) NEVER drop outgoing voice frames!
+    if (!needsProc && !this.relayEnabled) {
+      this.micSource.connect(this.analyser);
+      this.micSource.connect(this.testGain);
+      this._syncDirectTrackEnabled();
+      this._refreshAllPeerVolumes();
+      this._syncPlaybackMaster();
+      return;
+    }
+
     if (!this.highpass) {
       this.highpass = ctx.createBiquadFilter();
       this.highpass.type = 'highpass';
       this.lowpass = ctx.createBiquadFilter();
       this.lowpass.type = 'lowpass';
       this.compressor = ctx.createDynamicsCompressor();
-      this.analyser = ctx.createAnalyser();
-      this.analyser.fftSize = 256;
-      this.analyser.smoothingTimeConstant = 0.25;
-      this._meterBuf = new Float32Array(this.analyser.fftSize);
       this.gateGain = ctx.createGain();
       this.gateGain.gain.value = 1;
       this.inputGain = ctx.createGain();
       this.inputGain.gain.value = this.settings.inputVolume / 100;
       this.destNode = ctx.createMediaStreamDestination();
       this.processedStream = this.destNode.stream;
-      this.testGain = ctx.createGain();
-      this.testGain.gain.value = 0;
+    }
 
-      this.highpass.connect(this.lowpass);
-      this.lowpass.connect(this.compressor);
-      this.compressor.connect(this.analyser);
-      this.analyser.connect(this.gateGain);
-      this.gateGain.connect(this.inputGain);
-      this.inputGain.connect(this.destNode);
-      this.inputGain.connect(this.testGain);
-      this.testGain.connect(ctx.destination);
+    this.highpass.connect(this.lowpass);
+    this.lowpass.connect(this.compressor);
+    this.compressor.connect(this.analyser);
+    this.analyser.connect(this.gateGain);
+    this.gateGain.connect(this.inputGain);
+    this.inputGain.connect(this.destNode);
+    this.inputGain.connect(this.testGain);
+    if (this.relayEnabled) {
       this._mountCaptureWorklet();
+      if (this.captureWorklet) {
+        try { this.inputGain.connect(this.captureWorklet); } catch {}
+      }
     }
-    // Always disconnect any prior micSource BEFORE connecting a new one!
-    if (this.micSource) {
-      try { this.micSource.disconnect(); } catch {}
-      this.micSource = null;
-    }
-    this.micSource = ctx.createMediaStreamSource(this.rawMicStream);
+
     if (this.rnnoiseWorklet && this.settings.noiseSuppressionMode === 'ai') {
-      try { this.rnnoiseWorklet.disconnect(); } catch {}
       this.micSource.connect(this.rnnoiseWorklet);
       this.rnnoiseWorklet.connect(this.highpass);
     } else {
       this.micSource.connect(this.highpass);
     }
+    this._syncDirectTrackEnabled();
     this._applyFilterParams();
   }
 
@@ -1000,7 +1065,7 @@ export class AudioEngine {
     }
     if (this.rafId || !this.analyser) return;
     this.rafId = setInterval(() => {
-      if (!this.meterActive || !this.analyser || !this.gateGain || !this.ctx) {
+      if (!this.meterActive || !this.analyser || !this.ctx) {
         clearInterval(this.rafId);
         this.rafId = null;
         return;
@@ -1036,7 +1101,9 @@ export class AudioEngine {
         gateOpen = now - this.lastVoiceTs < 420;
       }
 
-      this.gateGain.gain.setTargetAtTime(gateOpen ? 1 : 0, ctxNow, gateOpen ? 0.012 : 0.07);
+      if (this.gateGain && (this._needsWebAudioProcessing() || this.relayEnabled)) {
+        this.gateGain.gain.setTargetAtTime(gateOpen ? 1 : 0, ctxNow, gateOpen ? 0.012 : 0.07);
+      }
 
       const speakingNow =
         !this.isMuted && !this.isDeafened && gateOpen &&
@@ -1058,27 +1125,41 @@ export class AudioEngine {
   }
 
   getProcessedTrack() {
+    if (!this._needsWebAudioProcessing() && this.rawMicStream) {
+      const raw = this.rawMicStream.getAudioTracks()[0];
+      if (raw) return raw;
+    }
     return this.processedStream ? this.processedStream.getAudioTracks()[0] || null : null;
   }
 
   async updateSettings(partial) {
     const prev = { ...this.settings };
+    const prevDirect = !this._needsWebAudioProcessing();
     this.settings = { ...this.settings, ...partial };
+    const nextDirect = !this._needsWebAudioProcessing();
     const restart =
       this.rawMicStream &&
       (prev.inputDeviceId !== this.settings.inputDeviceId ||
         prev.echoCancellation !== this.settings.echoCancellation ||
         prev.autoGainControl !== this.settings.autoGainControl ||
         (prev.noiseSuppressionMode === 'off') !== (this.settings.noiseSuppressionMode === 'off') ||
+        (prev.noiseSuppressionMode === 'ai') !== (this.settings.noiseSuppressionMode === 'ai') ||
         prev.audioBitrate !== this.settings.audioBitrate);
-    this._applyFilterParams();
     if (prev.outputDeviceId !== this.settings.outputDeviceId) await this._applyOutputDeviceToAll();
     if (restart) return await this.initMicrophone();
+    if (this.rawMicStream && prevDirect !== nextDirect) {
+      await this._syncRnnoiseNode();
+      this._buildInputGraph();
+      return this.getProcessedTrack();
+    }
+    this._syncDirectTrackEnabled();
+    this._applyFilterParams();
     return null;
   }
 
   setMuted(muted) {
     this.isMuted = Boolean(muted);
+    this._syncDirectTrackEnabled();
     this._syncCaptureState();
     if (this.isMuted && this.isSpeaking) {
       this.isSpeaking = false;
@@ -1088,6 +1169,7 @@ export class AudioEngine {
 
   setDeafened(deafened) {
     this.isDeafened = Boolean(deafened);
+    this._syncDirectTrackEnabled();
     this._syncCaptureState();
     this._syncPlaybackMaster();
     this._refreshAllPeerVolumes();
@@ -1099,14 +1181,19 @@ export class AudioEngine {
 
   setTestLoopback(enabled) {
     this.isTestingMic = Boolean(enabled);
+    this._syncDirectTrackEnabled();
     if (this.testGain && this.ctx) {
       this.testGain.gain.setTargetAtTime(this.isTestingMic ? 0.9 : 0, this.ctx.currentTime, 0.02);
     }
   }
 
   setRelayTransport(enabled, sendFn) {
+    const prev = this.relayEnabled;
     this.relayEnabled = Boolean(enabled);
     if (sendFn !== undefined) this.relaySendFn = sendFn;
+    if (this.rawMicStream && this.ctx && prev !== this.relayEnabled) {
+      this._buildInputGraph();
+    }
     this._syncCaptureState();
   }
 
@@ -1427,19 +1514,21 @@ export class AudioEngine {
     if (pressed) {
       this.externalPttActive = true;
       if (this.pttReleaseTimer) { clearTimeout(this.pttReleaseTimer); this.pttReleaseTimer = null; }
-      if (!this.pttPressed) { this.pttPressed = true; this.playSound('ptt-on'); }
+      if (!this.pttPressed) { this.pttPressed = true; this._syncDirectTrackEnabled(); this.playSound('ptt-on'); }
     } else {
       this.externalPttActive = false;
       if (this.pttPressed) {
         const delay = Math.max(0, Number(this.settings.pttReleaseMs) || 0);
         if (delay === 0) {
           this.pttPressed = false;
+          this._syncDirectTrackEnabled();
           this.playSound('ptt-off');
         } else {
           if (this.pttReleaseTimer) clearTimeout(this.pttReleaseTimer);
           this.pttReleaseTimer = setTimeout(() => {
             this.pttPressed = false;
             this.pttReleaseTimer = null;
+            this._syncDirectTrackEnabled();
             this.playSound('ptt-off');
           }, delay);
         }
@@ -1453,7 +1542,7 @@ export class AudioEngine {
     if (!code || code !== this.settings.pttKey) return;
     if (code === 'Mouse4' || code === 'Mouse5' || code === 'MouseMiddle') e.preventDefault();
     if (this.pttReleaseTimer) { clearTimeout(this.pttReleaseTimer); this.pttReleaseTimer = null; }
-    if (!this.pttPressed) { this.pttPressed = true; this.playSound('ptt-on'); }
+    if (!this.pttPressed) { this.pttPressed = true; this._syncDirectTrackEnabled(); this.playSound('ptt-on'); }
   }
 
   _handleMouseUp(e) {
@@ -1463,12 +1552,14 @@ export class AudioEngine {
     const delay = Math.max(0, Number(this.settings.pttReleaseMs) || 0);
     if (delay === 0) {
       this.pttPressed = false;
+      this._syncDirectTrackEnabled();
       this.playSound('ptt-off');
     } else {
       if (this.pttReleaseTimer) clearTimeout(this.pttReleaseTimer);
       this.pttReleaseTimer = setTimeout(() => {
         this.pttPressed = false;
         this.pttReleaseTimer = null;
+        this._syncDirectTrackEnabled();
         this.playSound('ptt-off');
       }, delay);
     }
@@ -1478,7 +1569,7 @@ export class AudioEngine {
     if (this.settings.inputMode !== 'ptt' || this._isTyping(e.target)) return;
     if (e.code === this.settings.pttKey) {
       if (this.pttReleaseTimer) { clearTimeout(this.pttReleaseTimer); this.pttReleaseTimer = null; }
-      if (!this.pttPressed) { this.pttPressed = true; this.playSound('ptt-on'); }
+      if (!this.pttPressed) { this.pttPressed = true; this._syncDirectTrackEnabled(); this.playSound('ptt-on'); }
     }
   }
 
@@ -1488,11 +1579,14 @@ export class AudioEngine {
       const delay = Math.max(0, Number(this.settings.pttReleaseMs) || 0);
       if (delay === 0) {
         this.pttPressed = false;
+        this._syncDirectTrackEnabled();
         this.playSound('ptt-off');
       } else {
+        if (this.pttReleaseTimer) clearTimeout(this.pttReleaseTimer);
         this.pttReleaseTimer = setTimeout(() => {
           this.pttPressed = false;
           this.pttReleaseTimer = null;
+          this._syncDirectTrackEnabled();
           this.playSound('ptt-off');
         }, delay);
       }
