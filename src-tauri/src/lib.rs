@@ -31,6 +31,7 @@ fn cleanup_old_update_files() {
 }
 
 struct CloseToTray(Arc<AtomicBool>);
+struct InVoice(Arc<AtomicBool>);
 struct CpuTracker(Mutex<HashMap<u32, (u64, Instant)>>);
 struct PendingInvite(Mutex<Option<String>>);
 struct SystemAudioState(Mutex<Option<Arc<AtomicBool>>>);
@@ -238,6 +239,13 @@ mod win_native {
     const INVALID_HANDLE_VALUE: isize = -1;
     const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
     const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_SET_INFORMATION: u32 = 0x0200;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    const PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION: u32 = 0x4;
     const PROCESS_VM_COUNTERS: u32 = 3;
     const PROCESS_COMMAND_LINE_INFORMATION: u32 = 60;
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x01;
@@ -298,10 +306,19 @@ mod win_native {
         buffer: *const u16,
     }
 
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessWorkingSetSize(h_process: isize, min: usize, max: usize) -> i32;
+        fn SetPriorityClass(h_process: isize, dw_priority_class: u32) -> i32;
+        fn SetProcessInformation(h_process: isize, info_class: u32, info: *const c_void, info_size: u32) -> i32;
         fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
         fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
@@ -566,6 +583,74 @@ mod win_native {
 
     pub fn trim_working_set() {
         unsafe { let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX); }
+    }
+
+    fn apply_handle_voice_qos(h: isize, active: bool) {
+        if h == 0 { return; }
+        unsafe {
+            let throttle = ProcessPowerThrottlingState {
+                version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+                control_mask: if active {
+                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION
+                } else {
+                    PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+                },
+                state_mask: 0,
+            };
+            let _ = SetProcessInformation(
+                h,
+                PROCESS_POWER_THROTTLING,
+                &throttle as *const _ as *const c_void,
+                size_of::<ProcessPowerThrottlingState>() as u32,
+            );
+            let prio = if active { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS };
+            let _ = SetPriorityClass(h, prio);
+        }
+    }
+
+    pub fn set_voice_tree_priority(active: bool) {
+        unsafe { apply_handle_voice_qos(GetCurrentProcess(), active); }
+        let self_pid = std::process::id();
+        let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE && snap != 0 {
+                let mut pe: ProcessEntry32W = zeroed();
+                pe.dw_size = size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut pe) != 0 {
+                    loop {
+                        let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                        all_procs.push((
+                            pe.th32_process_id,
+                            pe.th32_parent_process_id,
+                            String::from_utf16_lossy(&pe.sz_exe_file[..end]),
+                        ));
+                        if Process32NextW(snap, &mut pe) == 0 { break; }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        let mut tree: HashSet<u32> = HashSet::new();
+        tree.insert(self_pid);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (pid, ppid, name) in &all_procs {
+                if tree.contains(ppid) && !tree.contains(pid) && is_own_child_exe(name) {
+                    tree.insert(*pid);
+                    changed = true;
+                }
+            }
+        }
+        for pid in tree {
+            if pid == self_pid { continue; }
+            let h = unsafe { OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h != 0 {
+                apply_handle_voice_qos(h, active);
+                unsafe { CloseHandle(h); }
+            }
+        }
     }
 
     fn is_own_child_exe(name: &str) -> bool {
@@ -946,6 +1031,7 @@ mod win_native {
     pub fn detect_running_game() -> Option<String> { None }
     pub fn trim_working_set() {}
     pub fn trim_tree_working_sets() {}
+    pub fn set_voice_tree_priority(_active: bool) {}
     pub fn collect_snapshot(_prev: &mut HashMap<u32, (u64, Instant)>) -> ResourceSnapshot {
         ResourceSnapshot { total_ram_mb: 0.0, total_cpu_pct: 0.0, logical_cores: 1, process_count: 0, processes: vec![] }
     }
@@ -962,11 +1048,31 @@ fn bring_to_front(app: &AppHandle) {
     }
 }
 
-fn schedule_tray_trim() {
-    std::thread::spawn(|| {
+fn schedule_tray_trim(in_voice: Arc<AtomicBool>) {
+    if in_voice.load(Ordering::Relaxed) {
+        return;
+    }
+    std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(350));
-        win_native::trim_tree_working_sets();
+        if !in_voice.load(Ordering::Relaxed) {
+            win_native::trim_tree_working_sets();
+        }
     });
+}
+
+#[tauri::command]
+fn set_voice_priority(active: bool, in_voice: State<'_, InVoice>) {
+    in_voice.0.store(active, Ordering::Relaxed);
+    win_native::set_voice_tree_priority(active);
+    if active {
+        let flag = in_voice.0.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(1400));
+            if flag.load(Ordering::Relaxed) {
+                win_native::set_voice_tree_priority(true);
+            }
+        });
+    }
 }
 
 #[tauri::command]
@@ -1035,9 +1141,11 @@ fn take_pending_invite(pending: State<'_, PendingInvite>) -> Option<String> {
 }
 
 #[tauri::command]
-fn win_minimize(window: tauri::WebviewWindow) {
+fn win_minimize(window: tauri::WebviewWindow, in_voice: State<'_, InVoice>) {
     let _ = window.minimize();
-    win_native::trim_working_set();
+    if !in_voice.0.load(Ordering::Relaxed) {
+        win_native::trim_working_set();
+    }
 }
 
 #[tauri::command]
@@ -1046,11 +1154,11 @@ fn win_toggle_maximize(window: tauri::WebviewWindow) {
 }
 
 #[tauri::command]
-fn win_hide_to_tray(app: AppHandle, window: tauri::WebviewWindow, pref: State<'_, CloseToTray>) {
+fn win_hide_to_tray(app: AppHandle, window: tauri::WebviewWindow, pref: State<'_, CloseToTray>, in_voice: State<'_, InVoice>) {
     if pref.0.load(Ordering::Relaxed) {
         let _ = app.emit("window-visibility", false);
         let _ = window.hide();
-        schedule_tray_trim();
+        schedule_tray_trim(in_voice.0.clone());
     } else {
         app.exit(0);
     }
@@ -1554,6 +1662,8 @@ pub fn run() {
 
     let close_to_tray = Arc::new(AtomicBool::new(true));
     let close_pref_win = close_to_tray.clone();
+    let in_voice = Arc::new(AtomicBool::new(false));
+    let in_voice_win = in_voice.clone();
     let input_watcher = Arc::new((
         Mutex::new(InputWatchState { mouse_binds: Vec::new(), ptt: None }),
         Condvar::new(),
@@ -1562,6 +1672,7 @@ pub fn run() {
 
     tauri::Builder::default()
         .manage(CloseToTray(close_to_tray))
+        .manage(InVoice(in_voice))
         .manage(CpuTracker(Mutex::new(HashMap::new())))
         .manage(PendingInvite(Mutex::new(startup_invite)))
         .manage(InputWatcher(input_watcher))
@@ -1680,7 +1791,7 @@ pub fn run() {
                                 api.prevent_close();
                                 let _ = ah_close.emit("window-visibility", false);
                                 let _ = wc.hide();
-                                schedule_tray_trim();
+                                schedule_tray_trim(in_voice_win.clone());
                             } else {
                                 ah_close.exit(0);
                             }
@@ -1689,6 +1800,14 @@ pub fn run() {
                             let _ = ah_close.emit("window-focus", *focused);
                             if *focused {
                                 let _ = wc.request_user_attention(None);
+                            } else if in_voice_win.load(Ordering::Relaxed) {
+                                let iv = in_voice_win.clone();
+                                std::thread::spawn(move || {
+                                    std::thread::sleep(std::time::Duration::from_millis(160));
+                                    if iv.load(Ordering::Relaxed) {
+                                        win_native::set_voice_tree_priority(true);
+                                    }
+                                });
                             }
                         }
                         _ => {}
@@ -1696,6 +1815,7 @@ pub fn run() {
                 });
             }
             win_native::trim_working_set();
+            win_native::set_voice_tree_priority(false);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1714,6 +1834,7 @@ pub fn run() {
             detect_running_game,
             show_native_notification,
             set_close_to_tray,
+            set_voice_priority,
             get_resource_usage,
             set_global_shortcuts,
             set_global_ptt,

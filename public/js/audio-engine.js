@@ -205,11 +205,11 @@ class CakmaPlaybackProcessor extends AudioWorkletProcessor {
     if (len > 0) p.prevIn = samples[len - 1] / 32768;
 
     const avail = (p.w - p.r) & p.mask;
-    const primeTarget = (this.ctxRate * 0.105) | 0; // 105ms jitter cushion for silky Frankfurt relay
+    const primeTarget = (this.ctxRate * 0.12) | 0; // 120ms jitter cushion for silky Frankfurt relay under game load
     if (!p.primed && avail >= primeTarget) p.primed = true;
-    const maxKeep = (this.ctxRate * 0.28) | 0;
+    const maxKeep = (this.ctxRate * 0.34) | 0;
     if (avail > maxKeep) {
-      const keep = (this.ctxRate * 0.11) | 0;
+      const keep = (this.ctxRate * 0.13) | 0;
       p.r = (p.w - keep) & p.mask;
     }
   }
@@ -594,7 +594,8 @@ export class AudioEngine {
     this._cancelIdleSuspend();
     if (!this.ctx) {
       const AC = window.AudioContext || window.webkitAudioContext;
-      this.ctx = new AC({ latencyHint: 'interactive' });
+      // 'balanced' (~20ms WASAPI ring buffer) prevents game CPU/GPU DPC spikes from crackling audio
+      this.ctx = new AC({ latencyHint: 'balanced' });
       this._applyContextSinkId();
       this._ensureWorklets();
     }
@@ -1032,7 +1033,7 @@ export class AudioEngine {
         this.lastVoiceTs = now;
         gateOpen = true;
       } else {
-        gateOpen = now - this.lastVoiceTs < 280;
+        gateOpen = now - this.lastVoiceTs < 420;
       }
 
       this.gateGain.gain.setTargetAtTime(gateOpen ? 1 : 0, ctxNow, gateOpen ? 0.012 : 0.07);

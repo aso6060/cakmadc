@@ -1,4 +1,4 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=30';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=31';
 import { WebRTCMesh } from './webrtc.js?v=28';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
@@ -3657,6 +3657,9 @@ function setupMesh() {
 
 // Single idempotent voice cleanup (safe to call on leave, switch, error, WS close, unload, or repeatedly)
 function cleanupVoiceSession({ releaseMic = true, resetContext = true, notifyServer = false, keepConnectingTarget = false } = {}) {
+  if (!keepConnectingTarget && isTauri && tauriInvoke) {
+    tauriInvoke('set_voice_priority', { active: false }).catch(() => {});
+  }
   if (voiceConn.joinTimer) {
     clearTimeout(voiceConn.joinTimer);
     voiceConn.joinTimer = null;
@@ -4563,6 +4566,9 @@ function openWs() {
         voiceConn.joinTimer = null;
       }
       voiceConn.status = 'connected';
+      if (isTauri && tauriInvoke) {
+        tauriInvoke('set_voice_priority', { active: true }).catch(() => {});
+      }
       state.voiceServerId = msg.serverId || state.groupId;
       state.voiceServerName = msg.serverName || state.servers.find((s) => s.id === state.voiceServerId)?.name || state.serverName;
       state.activeChannelId = msg.channelId;
