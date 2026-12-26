@@ -1,6 +1,6 @@
 [package]
 name = "sesegel"
-version = "1.2.6"
+version = "1.2.4"
 description = "Hafif, dusuk pingli Rust masaustu sesli sohbet uygulamasi"
 authors = ["ÇakmaDC"]
 edition = "2021"
