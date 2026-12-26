@@ -1056,7 +1056,7 @@ function createSeseGelServer(options = {}) {
 
         // Davet linki veya mevcut bir davet kodu yanlışlıkla "Sunucu Kur" kutusuna yapıştırıldıysa yeni sunucu açma, doğrudan mevcut sunucuya katıl!
         const urlInviteMatch = rawInput.match(/(?:cakmadc:\/\/|çakmadc:\/\/|\/davet\/|\/invite\/)([a-zA-Z0-9_-]{4,32})/i);
-        const looksLikeUrl = /(?:https?:\/\/|cakmadc:\/\/|çakmadc:\/\/|onrender\.com|\/davet\/|\/invite\/)/i.test(rawInput);
+        const looksLikeUrl = /(?:https?:\/\/|cakmadc:\/\/|çakmadc:\/\/|onrender\.com|railway\.app|koyeb\.app|\/davet\/|\/invite\/)/i.test(rawInput);
         const candidateCode = urlInviteMatch ? urlInviteMatch[1] : (!/\s/.test(rawInput) && rawInput.length >= 6 && rawInput.length <= 24 ? rawInput : '');
         if (candidateCode && store.findActiveInvite(candidateCode)) {
           const joined = store.redeemInvite(candidateCode, selfUser.id);

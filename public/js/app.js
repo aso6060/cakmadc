@@ -43,15 +43,45 @@ const STORAGE_WEB_SESSION = 'cakmadc_session_v2';
 const STORAGE_PC_BACKUP = 'cakmadc_pc_backup_v1';
 const STORAGE_READ_STATE = 'cakmadc_read_state_v1';
 
-// Tek sabit sunucu adresi (kullanıcı elle adres girmez)
-const DEFAULT_CLOUD_SERVER = 'https://cakmadc-kabw.onrender.com';
+// Tek sabit sunucu adresi + GitHub dinamik yönlendirme (sunucu taşınsa bile .exe güncellemeden bağlanır!)
+const DEFAULT_CLOUD_SERVER = 'https://cakmadc-production.up.railway.app';
+const SERVER_URL_MANIFEST = 'https://raw.githubusercontent.com/aso6060/cakmadc/main/server-url.json';
+const STORAGE_SERVER_URL = 'cakmadc_server_url_v1';
 const MAX_CHAT_DOM = 80;
 const TEXT_DECODER = new TextDecoder();
 
 const isTauri = Boolean(window.__TAURI__ && window.__TAURI__.core);
 const tauriInvoke = isTauri ? window.__TAURI__.core.invoke : null;
 const tauriListen = isTauri && window.__TAURI__.event ? window.__TAURI__.event.listen : null;
-const SERVER_URL = isTauri ? DEFAULT_CLOUD_SERVER : window.location.origin;
+let SERVER_URL = (() => {
+  if (!isTauri) return window.location.origin;
+  try {
+    const cached = localStorage.getItem(STORAGE_SERVER_URL);
+    if (cached && /^https:\/\/[a-z0-9.-]+$/i.test(cached) && !cached.includes('cakmadc-kabw.onrender.com')) {
+      return cached;
+    }
+  } catch {}
+  return DEFAULT_CLOUD_SERVER;
+})();
+
+async function resolveCloudServerUrl() {
+  if (!isTauri) return SERVER_URL;
+  try {
+    const ctrl = new AbortController();
+    const t = setTimeout(() => ctrl.abort(), 2200);
+    const res = await fetch(`${SERVER_URL_MANIFEST}?t=${Date.now()}`, { cache: 'no-store', signal: ctrl.signal });
+    clearTimeout(t);
+    if (res.ok) {
+      const data = await res.json();
+      const raw = typeof data?.url === 'string' ? data.url.trim().replace(/\/+$/, '') : '';
+      if (/^https:\/\/[a-z0-9.-]+(?::\d{2,5})?$/i.test(raw)) {
+        SERVER_URL = raw;
+        try { localStorage.setItem(STORAGE_SERVER_URL, raw); } catch {}
+      }
+    }
+  } catch {}
+  return SERVER_URL;
+}
 
 const loadJson = (k, fb) => {
   try { const r = localStorage.getItem(k); return r ? { ...fb, ...JSON.parse(r) } : { ...fb }; } catch { return { ...fb }; }
@@ -6644,7 +6674,7 @@ function bindEvents() {
   function looksLikeInviteForCreate(raw) {
     const s = String(raw || '').trim();
     if (!s) return false;
-    if (/(?:https?:\/\/|cakmadc:\/\/|çakmadc:\/\/|onrender\.com|\/davet\/|\/invite\/)/i.test(s)) return true;
+    if (/(?:https?:\/\/|cakmadc:\/\/|çakmadc:\/\/|onrender\.com|railway\.app|koyeb\.app|\/davet\/|\/invite\/)/i.test(s)) return true;
     // Boşluksuz, hem harf hem rakam içeren 8-12 karakterlik rastgele davet kodu kalıbı
     if (/^[A-Za-z0-9]{8,12}$/.test(s) && /[0-9]/.test(s) && /[A-Z]/.test(s)) return true;
     return false;
@@ -7665,6 +7695,7 @@ function bindEvents() {
   updateControlsUI();
   bindEvents();
   await initDesktop();
+  await resolveCloudServerUrl();
   const initialBk = await initPcBackupFromDisk();
 
   // Web tarayıcısından /davet/KOD ile açıldıysa davet kodunu yakala

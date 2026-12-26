@@ -1385,9 +1385,16 @@ async fn check_latest_release() -> Result<String, String> {
 #[tauri::command]
 async fn download_file(url: String, filename: String) -> Result<String, String> {
     let clean_url = url.trim().to_string();
-    let allowed = clean_url.starts_with("https://cakmadc-kabw.onrender.com/api/files/")
-        || clean_url.starts_with("http://127.0.0.1:")
-        || clean_url.starts_with("http://localhost:");
+    let allowed = !clean_url.contains("..")
+        && (clean_url.starts_with("https://cakmadc-production.up.railway.app/api/files/")
+            || clean_url.starts_with("https://cakmadc-kabw.onrender.com/api/files/")
+            || (clean_url.starts_with("https://")
+                && clean_url.contains("/api/files/")
+                && (clean_url.contains(".up.railway.app/api/files/")
+                    || clean_url.contains(".koyeb.app/api/files/")
+                    || clean_url.contains(".onrender.com/api/files/")))
+            || clean_url.starts_with("http://127.0.0.1:")
+            || clean_url.starts_with("http://localhost:"));
     if !allowed || clean_url.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("Geçersiz dosya indirme adresi".into());
     }
