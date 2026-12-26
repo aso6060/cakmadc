@@ -541,6 +541,8 @@ export class AudioEngine {
     this.relaySendFn = null;
     this.relayEnabled = false;
     this._idleSuspendTimer = null;
+    this._sfxReverb = null;
+    this._sfxReverbCtx = null;
 
     this.onSpeakingChange = null;
     this.onLevelUpdate = null;
@@ -1506,6 +1508,37 @@ export class AudioEngine {
     return t === 'INPUT' || t === 'TEXTAREA' || t === 'SELECT' || el.isContentEditable;
   }
 
+  _ensureSfxReverb(ctx) {
+    if (this._sfxReverb && this._sfxReverbCtx === ctx) return this._sfxReverb;
+    try {
+      const sr = ctx.sampleRate || 48000;
+      const len = Math.floor(sr * 0.28);
+      const ir = ctx.createBuffer(2, len, sr);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = ir.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          const env = Math.pow(1 - i / len, 2.8);
+          d[i] = (Math.random() * 2 - 1) * env * (i < 80 ? i / 80 : 1);
+        }
+      }
+      const conv = ctx.createConvolver();
+      conv.buffer = ir;
+      const lp = ctx.createBiquadFilter();
+      lp.type = 'lowpass';
+      lp.frequency.value = 3400;
+      const wetGain = ctx.createGain();
+      wetGain.gain.value = 0.28;
+      conv.connect(lp);
+      lp.connect(wetGain);
+      wetGain.connect(ctx.destination);
+      this._sfxReverb = conv;
+      this._sfxReverbCtx = ctx;
+      return conv;
+    } catch {
+      return null;
+    }
+  }
+
   playSound(type) {
     if (!this.settings.soundEffects) return;
     if (type === 'chat' && this.settings.chatSounds === false) return;
@@ -1515,32 +1548,89 @@ export class AudioEngine {
     try {
       const ctx = this.ensureContext();
       const trigger = () => {
-        const now = ctx.currentTime + 0.005;
-        const beep = (f, off, dur, gVal = 0.13, w = 'sine') => {
+        const now = ctx.currentTime + 0.006;
+        const reverb = this._ensureSfxReverb(ctx);
+
+        const routeOut = (node, wet = 0) => {
+          node.connect(ctx.destination);
+          if (wet > 0 && reverb) {
+            const send = ctx.createGain();
+            send.gain.value = wet;
+            node.connect(send);
+            send.connect(reverb);
+          }
+        };
+
+        const tone = (off, f0, f1, dur, gVal = 0.13, w = 'sine', atk = 0.005, lp0 = 0, lp1 = 0, wet = 0) => {
+          const t = now + off;
           const o = ctx.createOscillator();
           const g = ctx.createGain();
           const peak = Math.max(0.0002, gVal * volScale);
           o.type = w;
-          o.frequency.setValueAtTime(f, now + off);
-          g.gain.setValueAtTime(0.0001, now + off);
-          g.gain.exponentialRampToValueAtTime(peak, now + off + 0.012);
-          g.gain.exponentialRampToValueAtTime(0.0001, now + off + dur);
-          o.connect(g);
-          g.connect(ctx.destination);
-          o.start(now + off);
-          o.stop(now + off + dur + 0.03);
+          o.frequency.setValueAtTime(Math.max(20, f0), t);
+          if (f1 && f1 !== f0) o.frequency.exponentialRampToValueAtTime(Math.max(20, f1), t + dur);
+          g.gain.setValueAtTime(0.0001, t);
+          g.gain.exponentialRampToValueAtTime(peak, t + Math.min(atk, dur * 0.45));
+          g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+          if (lp0 > 0) {
+            const flt = ctx.createBiquadFilter();
+            flt.type = 'lowpass';
+            flt.frequency.setValueAtTime(lp0, t);
+            if (lp1 > 0 && lp1 !== lp0) flt.frequency.exponentialRampToValueAtTime(lp1, t + dur);
+            o.connect(flt);
+            flt.connect(g);
+          } else {
+            o.connect(g);
+          }
+          routeOut(g, wet);
+          o.start(t);
+          o.stop(t + dur + 0.03);
         };
-        if (type === 'join') { beep(523.25, 0, 0.11, 0.14); beep(659.25, 0.065, 0.17, 0.14); }
-        else if (type === 'leave') { beep(493.88, 0, 0.11, 0.13); beep(349.23, 0.075, 0.17, 0.13); }
-        else if (type === 'mute') { beep(392, 0, 0.065, 0.11, 'triangle'); beep(293.66, 0.045, 0.09, 0.11, 'triangle'); }
-        else if (type === 'unmute') { beep(392, 0, 0.065, 0.11, 'triangle'); beep(587.33, 0.045, 0.095, 0.11, 'triangle'); }
-        else if (type === 'deafen') { beep(440, 0, 0.07, 0.12); beep(329.63, 0.055, 0.07, 0.12); beep(246.94, 0.11, 0.12, 0.12); }
-        else if (type === 'undeafen') { beep(293.66, 0, 0.07, 0.12); beep(440, 0.055, 0.07, 0.12); beep(587.33, 0.11, 0.12, 0.12); }
-        else if (type === 'ptt-on') beep(780, 0, 0.045, 0.07);
-        else if (type === 'ptt-off') beep(520, 0, 0.045, 0.06);
-        else if (type === 'chat') { beep(660, 0, 0.055, 0.09); beep(880, 0.05, 0.095, 0.085); }
-        else if (type === 'mention') { beep(783.99, 0, 0.075, 0.14); beep(1046.5, 0.065, 0.13, 0.13); }
-        else if (type === 'click') beep(600, 0, 0.035, 0.055);
+
+        // Oda Gir / Çık (#23 Yumuşak Piyano)
+        const piano = (off, f, dur, lp0, lp1, g2) => {
+          tone(off, f, f, dur, 0.11, 'triangle', 0.005, lp0, lp1, 0.45);
+          tone(off, f * 2, f * 2, dur * 0.55, g2, 'sine', 0.004, 0, 0, 0.40);
+        };
+
+        // Mikrofon / Sustur / Bas-Konuş / Bildirim (#3 Cam & Marimba)
+        const bell = (off, f, dur, gVal = 0.13) => {
+          tone(off, f, f, dur, gVal, 'sine', 0.005);
+          tone(off, f * 2, f * 2, dur * 0.55, gVal * 0.28, 'sine', 0.004);
+        };
+
+        if (type === 'join') {
+          piano(0, 523.25, 0.24, 1900, 520, 0.045);
+          piano(0.085, 783.99, 0.34, 1900, 520, 0.045);
+        } else if (type === 'leave') {
+          piano(0, 659.25, 0.22, 1700, 480, 0.04);
+          piano(0.09, 440.0, 0.34, 1700, 480, 0.04);
+        } else if (type === 'mute') {
+          bell(0, 440, 0.09, 0.12);
+          bell(0.05, 329.63, 0.13, 0.11);
+        } else if (type === 'unmute') {
+          bell(0, 440, 0.09, 0.12);
+          bell(0.05, 587.33, 0.14, 0.12);
+        } else if (type === 'deafen') {
+          bell(0, 493.88, 0.09, 0.12);
+          bell(0.055, 369.99, 0.10, 0.12);
+          bell(0.11, 293.66, 0.17, 0.12);
+        } else if (type === 'undeafen') {
+          bell(0, 329.63, 0.09, 0.12);
+          bell(0.055, 440, 0.10, 0.12);
+          bell(0.11, 659.25, 0.18, 0.13);
+        } else if (type === 'ptt-on') {
+          bell(0, 698.46, 0.07, 0.09);
+        } else if (type === 'ptt-off') {
+          bell(0, 523.25, 0.07, 0.08);
+        } else if (type === 'chat') {
+          bell(0, 880, 0.12, 0.10);
+        } else if (type === 'mention') {
+          bell(0, 783.99, 0.11, 0.13);
+          bell(0.075, 1046.5, 0.20, 0.14);
+        } else if (type === 'click') {
+          bell(0, 660, 0.045, 0.06);
+        }
       };
 
       if (ctx.state === 'running') {
@@ -1548,7 +1638,7 @@ export class AudioEngine {
       } else {
         ctx.resume().then(trigger).catch(() => {});
       }
-      this.suspendIfIdle(1800);
+      this.suspendIfIdle(2200);
     } catch {}
   }
 

@@ -316,6 +316,25 @@ const MIGRATIONS = [
       db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_dm_key ON servers(dm_key) WHERE dm_key IS NOT NULL;');
     },
   },
+  {
+    version: 8,
+    name: 'authoritative_channel_read_state',
+    up(db) {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS channel_read_state (
+          user_id TEXT NOT NULL,
+          server_id TEXT NOT NULL,
+          channel_id TEXT NOT NULL,
+          last_read_seq INTEGER NOT NULL DEFAULT 0,
+          last_read_msg_id TEXT,
+          updated_at INTEGER NOT NULL,
+          PRIMARY KEY (user_id, server_id, channel_id),
+          FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_channel_read_state_user ON channel_read_state(user_id, server_id);
+      `);
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
@@ -604,6 +623,18 @@ function createDatabase(options = {}) {
     hasOlderThan: db.prepare('SELECT 1 AS yes FROM messages WHERE server_id = ? AND channel_id = ? AND seq < ? LIMIT 1'),
     getChannelMaxSeq: db.prepare('SELECT MAX(seq) AS max_seq FROM messages WHERE server_id = ? AND channel_id = ?'),
     countUnreadAfterSeq: db.prepare('SELECT COUNT(*) AS c FROM messages WHERE server_id = ? AND channel_id = ? AND seq > ? AND user_id != ?'),
+    getReadStateRow: db.prepare('SELECT last_read_seq, last_read_msg_id, updated_at FROM channel_read_state WHERE user_id = ? AND server_id = ? AND channel_id = ?'),
+    upsertReadStateRow: db.prepare(`
+      INSERT INTO channel_read_state (user_id, server_id, channel_id, last_read_seq, last_read_msg_id, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+      ON CONFLICT(user_id, server_id, channel_id) DO UPDATE SET
+        last_read_seq = excluded.last_read_seq,
+        last_read_msg_id = COALESCE(excluded.last_read_msg_id, channel_read_state.last_read_msg_id),
+        updated_at = excluded.updated_at
+    `),
+    getFirstUnreadAfterSeq: db.prepare('SELECT id, seq FROM messages WHERE server_id = ? AND channel_id = ? AND seq > ? AND user_id != ? ORDER BY seq ASC LIMIT 1'),
+    getMsgSeqById: db.prepare('SELECT seq FROM messages WHERE id = ? AND server_id = ? AND channel_id = ?'),
+    getMsgAtOrBeforeSeq: db.prepare('SELECT id, seq FROM messages WHERE server_id = ? AND channel_id = ? AND seq <= ? ORDER BY seq DESC LIMIT 1'),
     setMessagePinned: db.prepare('UPDATE messages SET pinned = ?, pinned_at = ?, pinned_by = ? WHERE id = ? AND server_id = ?'),
 
     getMessageReactions: db.prepare(`
@@ -1365,30 +1396,86 @@ function createDatabase(options = {}) {
     return { ok: true, id: row.id, channelId: row.channel_id, wasPinned: Boolean(row.pinned) };
   }
 
+  function markChannelRead(userId, serverId, channelId, seq = null, msgId = null, allowLower = false) {
+    if (!userId || !serverId || !channelId) return null;
+    const maxSeq = Number(stmts.getChannelMaxSeq.get(serverId, channelId)?.max_seq || 0);
+    let targetSeq = seq != null && Number.isFinite(Number(seq)) ? Math.max(0, Math.min(maxSeq, Number(seq))) : maxSeq;
+    const prevRow = stmts.getReadStateRow.get(userId, serverId, channelId);
+    const prevSeq = prevRow ? Math.min(maxSeq, Number(prevRow.last_read_seq) || 0) : -1;
+    if (!allowLower && prevSeq >= 0 && targetSeq < prevSeq) {
+      targetSeq = prevSeq;
+    }
+    let resolvedMsgId = msgId || null;
+    if (!resolvedMsgId && targetSeq > 0) {
+      resolvedMsgId = stmts.getMsgAtOrBeforeSeq.get(serverId, channelId, targetSeq)?.id || null;
+    }
+    stmts.upsertReadStateRow.run(userId, serverId, channelId, targetSeq, resolvedMsgId, Date.now());
+    return { lastReadSeq: targetSeq, lastReadMsgId: resolvedMsgId };
+  }
+
+  function getChannelReadInfo(userId, serverId, channelId, clientReadSeq = null) {
+    const maxSeq = Number(stmts.getChannelMaxSeq.get(serverId, channelId)?.max_seq || 0);
+    const dbRow = stmts.getReadStateRow.get(userId, serverId, channelId);
+
+    let effectiveRead = null;
+    if (dbRow) {
+      let stored = Number(dbRow.last_read_seq) || 0;
+      if (stored > maxSeq) {
+        if (dbRow.last_read_msg_id) {
+          const byId = stmts.getMsgSeqById.get(dbRow.last_read_msg_id, serverId, channelId);
+          stored = byId ? Number(byId.seq) : maxSeq;
+        } else {
+          stored = maxSeq;
+        }
+        stmts.upsertReadStateRow.run(userId, serverId, channelId, stored, dbRow.last_read_msg_id || null, Date.now());
+      }
+      effectiveRead = stored;
+    } else if (clientReadSeq != null && Number.isFinite(Number(clientReadSeq)) && Number(clientReadSeq) >= 0) {
+      const cSeq = Number(clientReadSeq);
+      effectiveRead = cSeq <= maxSeq ? cSeq : maxSeq;
+      const mid = effectiveRead > 0 ? (stmts.getMsgAtOrBeforeSeq.get(serverId, channelId, effectiveRead)?.id || null) : null;
+      stmts.upsertReadStateRow.run(userId, serverId, channelId, effectiveRead, mid, Date.now());
+    } else {
+      effectiveRead = maxSeq;
+      const mid = maxSeq > 0 ? (stmts.getMsgAtOrBeforeSeq.get(serverId, channelId, maxSeq)?.id || null) : null;
+      stmts.upsertReadStateRow.run(userId, serverId, channelId, maxSeq, mid, Date.now());
+    }
+
+    if (maxSeq > effectiveRead) {
+      const cnt = Number(stmts.countUnreadAfterSeq.get(serverId, channelId, effectiveRead, userId)?.c || 0);
+      const firstRow = stmts.getFirstUnreadAfterSeq.get(serverId, channelId, effectiveRead, userId);
+      return {
+        lastReadSeq: effectiveRead,
+        latestSeq: maxSeq,
+        count: cnt,
+        firstUnreadMsgId: firstRow ? firstRow.id : null,
+      };
+    }
+    return {
+      lastReadSeq: effectiveRead,
+      latestSeq: maxSeq,
+      count: 0,
+      firstUnreadMsgId: null,
+    };
+  }
+
   function getUnreadCountsForUser(userId, readMap = {}) {
     const out = {};
     if (!userId) return out;
     const srvs = stmts.getUserServers.all(userId);
     const mapObj = readMap && typeof readMap === 'object' ? readMap : {};
-    const knownServers = new Set();
-    for (const k of Object.keys(mapObj)) {
-      const idx = k.indexOf(':');
-      if (idx > 0) knownServers.add(k.slice(0, idx));
-    }
     for (const s of srvs) {
       const chs = stmts.getChannelsByType.all(s.id, 'text');
-      const serverKnown = knownServers.has(s.id);
       for (const ch of chs) {
         const key = `${s.id}:${ch.id}`;
-        const latestSeq = Number(stmts.getChannelMaxSeq.get(s.id, ch.id)?.max_seq || 0);
-        const hasKey = Object.prototype.hasOwnProperty.call(mapObj, key);
-        const effectiveRead = hasKey ? Number(mapObj[key]) : (serverKnown ? 0 : NaN);
-        if (Number.isFinite(effectiveRead) && effectiveRead >= 0 && latestSeq > effectiveRead) {
-          const cnt = Number(stmts.countUnreadAfterSeq.get(s.id, ch.id, effectiveRead, userId)?.c || 0);
-          out[key] = { count: cnt, latestSeq };
-        } else {
-          out[key] = { count: 0, latestSeq };
-        }
+        const hasClient = Object.prototype.hasOwnProperty.call(mapObj, key);
+        const info = getChannelReadInfo(userId, s.id, ch.id, hasClient ? Number(mapObj[key]) : null);
+        out[key] = {
+          count: info.count,
+          latestSeq: info.latestSeq,
+          lastReadSeq: info.lastReadSeq,
+          firstUnreadMsgId: info.firstUnreadMsgId,
+        };
       }
     }
     return out;
@@ -1826,6 +1913,8 @@ function createDatabase(options = {}) {
     votePoll,
     closePoll,
     deleteMessage,
+    markChannelRead,
+    getChannelReadInfo,
     getUnreadCountsForUser,
     getRecentMessages,
     getOlderMessages,

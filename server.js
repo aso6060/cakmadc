@@ -114,6 +114,7 @@ const MUTATING_STORE_METHODS = new Set([
   'votePoll',
   'closePoll',
   'deleteMessage',
+  'markChannelRead',
   'toggleReaction',
   'togglePinMessage',
   'saveMessageForUser',
@@ -730,7 +731,9 @@ function createSeseGelServer(options = {}) {
       let history = { messages: [], hasMore: false, oldestSeq: null, latestSeq: null };
       let missedMessages = null;
       let resolvedJumpId = null;
+      let readInfo = { lastReadSeq: 0, latestSeq: 0, count: 0, firstUnreadMsgId: null };
       if (auth.ok) {
+        readInfo = store.getChannelReadInfo(selfUser.id, serverId, activeTextCh.id);
         if (jumpMessageId) {
           const around = store.getMessagesAround(serverId, activeTextCh.id, jumpMessageId);
           if (around.ok) {
@@ -739,10 +742,13 @@ function createSeseGelServer(options = {}) {
           } else {
             history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
           }
+        } else if (Number(lastSeq) > 0) {
+          missedMessages = store.getMissedMessages(serverId, activeTextCh.id, Number(lastSeq), 200);
+          history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
+        } else if (readInfo.count > 0 && readInfo.firstUnreadMsgId) {
+          const around = store.getMessagesAround(serverId, activeTextCh.id, readInfo.firstUnreadMsgId, 20, 80);
+          history = around.ok ? around : store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
         } else {
-          if (Number(lastSeq) > 0) {
-            missedMessages = store.getMissedMessages(serverId, activeTextCh.id, Number(lastSeq), 200);
-          }
           history = store.getRecentMessages(serverId, activeTextCh.id, PAGE_SIZE);
         }
       }
@@ -785,6 +791,9 @@ function createSeseGelServer(options = {}) {
         pinnedMessages,
         savedMessages,
         jumpMessageId: resolvedJumpId,
+        lastReadSeq: readInfo.lastReadSeq,
+        firstUnreadMsgId: readInfo.firstUnreadMsgId,
+        unreadCount: readInfo.count,
         e2ee: {
           initialized: store.hasServerE2eeInitialized(serverId),
           myEnvelopes: store.getUserServerKeyEnvelopes(serverId, selfUser.id),
@@ -1492,7 +1501,14 @@ function createSeseGelServer(options = {}) {
         }
         selfConn.viewTextChannelId = chId;
         store.setUserLastLocation(selfUser.id, currentServerId, chId);
-        const page = store.getRecentMessages(currentServerId, chId, PAGE_SIZE);
+        const readInfo = store.getChannelReadInfo(selfUser.id, currentServerId, chId);
+        let page;
+        if (readInfo.count > 0 && readInfo.firstUnreadMsgId) {
+          const around = store.getMessagesAround(currentServerId, chId, readInfo.firstUnreadMsgId, 20, 80);
+          page = around.ok ? around : store.getRecentMessages(currentServerId, chId, PAGE_SIZE);
+        } else {
+          page = store.getRecentMessages(currentServerId, chId, PAGE_SIZE);
+        }
         sendJson(ws, {
           type: 'text-channel-opened',
           serverId: currentServerId,
@@ -1502,7 +1518,22 @@ function createSeseGelServer(options = {}) {
           oldestSeq: page.oldestSeq,
           latestSeq: page.latestSeq,
           pinnedMessages: store.getPinnedMessages(currentServerId, chId),
+          lastReadSeq: readInfo.lastReadSeq,
+          firstUnreadMsgId: readInfo.firstUnreadMsgId,
+          unreadCount: readInfo.count,
         });
+      } else if (data.type === 'mark-channel-read') {
+        const targetSid = sanitizeId(data.serverId) || currentServerId;
+        const chId = sanitizeId(data.channelId) || selfConn.viewTextChannelId || 'genel';
+        const auth = store.canAccessChannel(targetSid, selfUser.id, chId, PERM_VIEW_HISTORY);
+        if (!auth.ok) return;
+        store.markChannelRead(
+          selfUser.id,
+          targetSid,
+          chId,
+          data.seq != null ? Number(data.seq) : null,
+          sanitizeId(data.messageId) || null
+        );
       } else if (data.type === 'list-invites') {
         const targetSid = sanitizeId(data.serverId) || currentServerId;
         const perm = store.hasServerPerm(targetSid, selfUser.id, PERM_VIEW_HISTORY);
@@ -1654,6 +1685,7 @@ function createSeseGelServer(options = {}) {
             ts: Date.now(),
           });
           if (saved) {
+            store.markChannelRead(selfUser.id, currentServerId, chId, saved.seq, saved.id);
             broadcastRoom(currentServerId, { type: 'chat', serverId: currentServerId, ...saved }, null, true);
             // Cross-server okunmamış rozeti & @etiket bildirimi: bu sunucunun tüm çevrimiçi üyelerine gönder
             try {

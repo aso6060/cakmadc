@@ -2608,7 +2608,7 @@ dependencies = [
 
 [[package]]
 name = "sesegel"
-version = "1.2.5"
+version = "1.2.6"
 dependencies = [
  "serde",
  "tauri",
@@ -2616,6 +2616,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tokio",
  "windows",
+ "windows-core",
 ]
 
 [[package]]

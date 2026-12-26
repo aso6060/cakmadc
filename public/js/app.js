@@ -1,7 +1,52 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=34';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=35';
 import { WebRTCMesh } from './webrtc.js?v=28';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
+
+const TWEMOJI_SVG_BASE = 'https://cdn.jsdelivr.net/gh/jdecked/twemoji@15.1.0/assets/svg';
+const EMOJI_SEQ_RE = /(?:[\u{1F1E6}-\u{1F1FF}]{2}|[#*0-9]\uFE0F?\u20E3|\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?(?:\u200D\p{Extended_Pictographic}(?:\uFE0F|\p{Emoji_Modifier})?)*)/gu;
+
+function toTwemojiCodePoint(str) {
+  const cps = [];
+  const hasZwj = str.includes('\u200d');
+  for (const ch of str) {
+    const cp = ch.codePointAt(0);
+    if (cp === 0xfe0f && !hasZwj) continue;
+    cps.push(cp.toString(16));
+  }
+  return cps.join('-');
+}
+
+function twemojiImgHtml(emoji) {
+  const cp = toTwemojiCodePoint(emoji);
+  if (!cp) return escapeHtml(emoji);
+  const safeAlt = escapeHtml(emoji);
+  return `<img class="twemoji" src="${TWEMOJI_SVG_BASE}/${cp}.svg" alt="${safeAlt}" draggable="false" loading="lazy" onerror="this.replaceWith(document.createTextNode(this.alt))">`;
+}
+
+function twemojiReplaceInEscaped(escapedText) {
+  if (!escapedText) return escapedText;
+  return escapedText.replace(EMOJI_SEQ_RE, (m) => twemojiImgHtml(m));
+}
+
+function countEmojiOnlyMessage(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return 0;
+  const compact = trimmed.replace(/\s+/g, '');
+  if (!compact) return 0;
+  const matches = compact.match(EMOJI_SEQ_RE);
+  if (!matches || matches.length === 0) return 0;
+  const leftover = compact.replace(EMOJI_SEQ_RE, '');
+  if (leftover.length > 0) return 0;
+  return matches.length;
+}
+
+function getEmojiJumboClass(raw) {
+  const cnt = countEmojiOnlyMessage(raw);
+  if (cnt === 1) return ' emoji-jumbo-single';
+  if (cnt >= 2 && cnt <= 3) return ' emoji-jumbo';
+  return '';
+}
 
 const SCREEN_QUALITY_PROFILES = {
   '480_30': { w: 854, h: 480, fps: 30, maxBitrate: 650_000, relayMaxW: 640, relayIntervalMs: 110, relayQuality: 0.54, label: '480p 30 FPS' },
@@ -335,7 +380,7 @@ const linkify = (s) => {
   let match;
   while ((match = re.exec(raw)) !== null) {
     if (match.index > lastIdx) {
-      out += formatMentionsInEscaped(escapeHtml(raw.slice(lastIdx, match.index)));
+      out += twemojiReplaceInEscaped(formatMentionsInEscaped(escapeHtml(raw.slice(lastIdx, match.index))));
     }
     let token = match[0];
     let trailing = '';
@@ -346,7 +391,7 @@ const linkify = (s) => {
       token = token.slice(0, -1);
     }
     if (token.length < 4) {
-      out += formatMentionsInEscaped(escapeHtml(match[0]));
+      out += twemojiReplaceInEscaped(formatMentionsInEscaped(escapeHtml(match[0])));
     } else {
       const href = /^www\./i.test(token) ? `https://${token}` : token;
       const safeHref = escapeHtml(href);
@@ -356,7 +401,7 @@ const linkify = (s) => {
     lastIdx = re.lastIndex;
   }
   if (lastIdx < raw.length) {
-    out += formatMentionsInEscaped(escapeHtml(raw.slice(lastIdx)));
+    out += twemojiReplaceInEscaped(formatMentionsInEscaped(escapeHtml(raw.slice(lastIdx))));
   }
   return out;
 };
@@ -411,7 +456,8 @@ function getLastReadSeq(serverId, channelId) {
   return Number.isFinite(n) && n >= 0 ? n : null;
 }
 
-function markChannelRead(serverId, channelId, seq) {
+let lastSentReadSyncKey = '';
+function markChannelRead(serverId, channelId, seq, syncServer = true, msgId = null) {
   if (!serverId || !channelId) return;
   const key = `${serverId}:${channelId}`;
   const targetSeq = Number.isFinite(Number(seq)) && Number(seq) >= 0 ? Number(seq) : 0;
@@ -419,6 +465,13 @@ function markChannelRead(serverId, channelId, seq) {
   if (targetSeq > prev || prev < 0) {
     readStateMap[key] = targetSeq;
     saveReadState(true);
+  }
+  if (syncServer && targetSeq > 0 && ws && ws.readyState === WebSocket.OPEN) {
+    const syncKey = `${key}:${targetSeq}`;
+    if (lastSentReadSyncKey !== syncKey) {
+      lastSentReadSyncKey = syncKey;
+      wsSend({ type: 'mark-channel-read', serverId, channelId, seq: targetSeq, messageId: msgId || undefined });
+    }
   }
 }
 
@@ -1170,9 +1223,17 @@ async function handleIncomingE2eeEnvelope(serverId, envelope) {
     schedulePcBackupSave();
     if (serverId === state.groupId) {
       updateE2eeBadgeUI(true);
+      const prevScrollTop = els.chatMsgs.scrollTop;
+      const wasNearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 140;
       await decryptMessageList(serverId, state.chatMessages);
       await decryptMessageList(serverId, state.pinnedMessages);
       renderChatHistory(true);
+      if (wasNearBottom) {
+        scrollChatToBottom();
+      } else {
+        els.chatMsgs.scrollTop = prevScrollTop;
+        requestAnimationFrame(() => { els.chatMsgs.scrollTop = prevScrollTop; });
+      }
       renderPinsUI();
     }
   }
@@ -4410,13 +4471,21 @@ function openWs() {
           if (!info || typeof info !== 'object') continue;
           const cnt = Number(info.count) || 0;
           const latest = Number(info.latestSeq) || 0;
-          if (!Object.prototype.hasOwnProperty.call(readStateMap, k)) {
+          const srvRead = info.lastReadSeq != null && Number.isFinite(Number(info.lastReadSeq)) ? Number(info.lastReadSeq) : null;
+          if (srvRead !== null) {
+            if (readStateMap[k] !== srvRead) {
+              readStateMap[k] = srvRead;
+              readInitChanged = true;
+            }
+          } else if (!Object.prototype.hasOwnProperty.call(readStateMap, k) || Number(readStateMap[k]) > latest) {
             readStateMap[k] = latest;
             readInitChanged = true;
           }
           if (cnt > 0) {
             const prev = state.unreadByChannel.get(k);
             state.unreadByChannel.set(k, { count: Math.max(cnt, prev?.count || 0), mentions: prev?.mentions || 0 });
+          } else {
+            state.unreadByChannel.delete(k);
           }
         }
         if (readInitChanged) saveReadState(false);
@@ -4442,15 +4511,20 @@ function openWs() {
       showScreen('server');
 
       const nextChatKey = `${state.groupId}:${state.activeTextChannelId}`;
-      const isSameChannelReconnect =
-        !msg.jumpMessageId && state.chatKey === nextChatKey && state.seenMsgIds.size > 0 && Array.isArray(msg.missedMessages);
+      const isAlreadyOpenSameChannel =
+        !msg.jumpMessageId && state.chatKey === nextChatKey && state.seenMsgIds.size > 0;
 
       await syncServerE2ee(state.groupId, msg.e2ee || null);
 
-      if (isSameChannelReconnect) {
-        await decryptMessageList(state.groupId, msg.missedMessages);
-        for (const item of msg.missedMessages) {
-          appendChat(item, true);
+      if (isAlreadyOpenSameChannel) {
+        const incoming = Array.isArray(msg.missedMessages) && msg.missedMessages.length > 0
+          ? msg.missedMessages
+          : (Array.isArray(msg.chatHistory) ? msg.chatHistory : []);
+        await decryptMessageList(state.groupId, incoming);
+        for (const item of incoming) {
+          if (item?.id && !state.seenMsgIds.has(item.id)) {
+            appendChat(item, true);
+          }
         }
         if (state.windowFocused && !state.appHidden && !document.hidden) {
           updateReadProgressFromViewport();
@@ -4461,7 +4535,13 @@ function openWs() {
         state.seenMsgIds.clear();
         state.oldestSeq = msg.oldestSeq ?? null;
         state.latestSeq = msg.latestSeq ?? null;
-        state.resumeAfterSeq = getLastReadSeq(state.groupId, state.activeTextChannelId);
+        const srvRead = msg.lastReadSeq != null && Number.isFinite(Number(msg.lastReadSeq)) ? Number(msg.lastReadSeq) : null;
+        if (srvRead !== null) {
+          readStateMap[nextChatKey] = srvRead;
+          saveReadState(false);
+        }
+        state.resumeAfterSeq = srvRead !== null ? srvRead : getLastReadSeq(state.groupId, state.activeTextChannelId);
+        state.firstUnreadMsgId = !msg.jumpMessageId ? (msg.firstUnreadMsgId || null) : null;
         state.hasMoreHistory = Boolean(msg.hasMoreHistory);
         state.loadingOlderHistory = false;
         const initial = Array.isArray(msg.chatHistory) ? msg.chatHistory.slice() : [];
@@ -4482,7 +4562,7 @@ function openWs() {
       renderSavedMessagesUI();
       if (msg.jumpMessageId) {
         focusMessageInChat(msg.jumpMessageId);
-      } else if (!isSameChannelReconnect) {
+      } else if (!isAlreadyOpenSameChannel) {
         positionChatScrollAfterRender();
       }
       schedulePcBackupSave(true);
@@ -4516,7 +4596,13 @@ function openWs() {
       state.seenMsgIds.clear();
       state.oldestSeq = msg.oldestSeq ?? null;
       state.latestSeq = msg.latestSeq ?? null;
-      state.resumeAfterSeq = getLastReadSeq(state.groupId, state.activeTextChannelId);
+      const srvReadCh = msg.lastReadSeq != null && Number.isFinite(Number(msg.lastReadSeq)) ? Number(msg.lastReadSeq) : null;
+      if (srvReadCh !== null) {
+        readStateMap[`${state.groupId}:${state.activeTextChannelId}`] = srvReadCh;
+        saveReadState(false);
+      }
+      state.resumeAfterSeq = srvReadCh !== null ? srvReadCh : getLastReadSeq(state.groupId, state.activeTextChannelId);
+      state.firstUnreadMsgId = !msg.jumpMessageId ? (msg.firstUnreadMsgId || null) : null;
       state.hasMoreHistory = Boolean(msg.hasMoreHistory);
       state.loadingOlderHistory = false;
       state.pinnedMessages = Array.isArray(msg.pinnedMessages) ? msg.pinnedMessages : [];
@@ -4892,7 +4978,10 @@ function openWs() {
       for (const row of rows) {
         if (row.dataset.msgId !== msg.messageId) continue;
         const textEl = row.querySelector('.chat-msg-text');
-        if (textEl) textEl.innerHTML = linkify(tempObj.text);
+        if (textEl) {
+          textEl.className = `chat-msg-text${!targetMsg?.attachment && !targetMsg?.forwarded && !targetMsg?.poll ? getEmojiJumboClass(tempObj.text) : ''}`;
+          textEl.innerHTML = linkify(tempObj.text);
+        }
         const head = row.querySelector('.chat-msg-head');
         if (head && !head.querySelector('.chat-edited-tag')) {
           const et = document.createElement('span');
@@ -5144,21 +5233,32 @@ async function toggleScreenShare() {
       height: { ideal: sq.h, max: sq.h },
       frameRate: { ideal: sq.fps, max: sq.fps },
     };
-    try {
+    if (isTauri) {
+      // Desktop Tauri uses native WASAPI Process-Excluded Loopback (CDS1), which excludes
+      // CakmaDC's own voice audio so viewers never hear their own voice echoed back.
+      // Do NOT capture un-excluded WebView2 audio via getDisplayMedia/WebRTC P2P.
       state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
         video: videoConstraints,
-        audio: {
-          echoCancellation: false,
-          noiseSuppression: false,
-          autoGainControl: false,
-        },
-        systemAudio: 'include',
+        audio: false,
       });
-    } catch {
-      state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
-        video: videoConstraints,
-        audio: true,
-      });
+    } else {
+      try {
+        state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: {
+            echoCancellation: false,
+            noiseSuppression: false,
+            autoGainControl: false,
+          },
+          systemAudio: 'include',
+          selfBrowserSurface: 'exclude',
+        });
+      } catch {
+        state.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+          video: videoConstraints,
+          audio: true,
+        });
+      }
     }
     const vt = state.localScreenStream.getVideoTracks()[0];
     if (vt) {
@@ -5505,7 +5605,7 @@ function renderEmojiCategoryBar() {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = `emoji-cat-btn${emojiPickerCategory === c.id ? ' active' : ''}`;
-    btn.textContent = c.icon;
+    btn.innerHTML = twemojiImgHtml(c.icon);
     btn.title = c.title;
     btn.addEventListener('click', () => {
       emojiPickerCategory = c.id;
@@ -5535,7 +5635,7 @@ function renderEmojiGrid() {
       const b = document.createElement('button');
       b.type = 'button';
       b.className = 'emoji-item-btn';
-      b.textContent = ch;
+      b.innerHTML = twemojiImgHtml(ch);
       if (kw) b.title = kw;
       b.addEventListener('click', () => insertEmojiIntoChat(ch));
       grid.appendChild(b);
@@ -5844,7 +5944,7 @@ function renderMessageReactions(row, msg) {
     pill.type = 'button';
     pill.className = `chat-react-pill${mine ? ' reacted' : ''}`;
     pill.title = mine ? 'Tepkini kaldır' : 'Tepki ekle';
-    pill.innerHTML = `<span>${escapeHtml(r.emoji)}</span><span class="chat-react-count">${r.count || users.length}</span>`;
+    pill.innerHTML = `<span>${twemojiImgHtml(r.emoji)}</span><span class="chat-react-count">${r.count || users.length}</span>`;
     pill.addEventListener('click', (e) => {
       e.stopPropagation();
       wsSend({ type: 'toggle-reaction', messageId: msg.id, emoji: r.emoji });
@@ -5930,6 +6030,7 @@ function buildChatRow(msg, isLive = false) {
       img.loading = 'lazy';
       img.decoding = 'async';
       img.addEventListener('load', () => {
+        if (els.chatMsgs.querySelector('.chat-unread-divider')) return;
         const nearBottom = els.chatMsgs.scrollHeight - els.chatMsgs.scrollTop - els.chatMsgs.clientHeight < 360;
         if (nearBottom) els.chatMsgs.scrollTop = els.chatMsgs.scrollHeight;
       });
@@ -5989,7 +6090,8 @@ function buildChatRow(msg, isLive = false) {
   } else {
     if (msg.text) {
       const textEl = document.createElement('div');
-      textEl.className = 'chat-msg-text';
+      const jumboCls = !msg.attachment && !msg.poll ? getEmojiJumboClass(msg.text) : '';
+      textEl.className = `chat-msg-text${jumboCls}`;
       textEl.innerHTML = linkify(msg.text);
       body.appendChild(textEl);
     }
@@ -6056,7 +6158,14 @@ function renderChatHistory(skipAutoScroll = false) {
     deduped.push(item);
   }
   state.chatMessages = deduped;
-  state.chatWindowStart = Math.max(0, deduped.length - MAX_CHAT_DOM);
+  const firstUnreadIdx = state.firstUnreadMsgId
+    ? deduped.findIndex((m) => m.id === state.firstUnreadMsgId)
+    : (state.resumeAfterSeq !== null
+        ? deduped.findIndex((m) => typeof m.seq === 'number' && m.seq > state.resumeAfterSeq && m.from !== state.selfId)
+        : -1);
+  state.chatWindowStart = firstUnreadIdx !== -1
+    ? Math.max(0, Math.min(firstUnreadIdx - 12, deduped.length - MAX_CHAT_DOM))
+    : Math.max(0, deduped.length - MAX_CHAT_DOM);
   const frag = document.createDocumentFragment();
   let lastDayKey = null;
   let unreadDividerInserted = false;
@@ -6068,7 +6177,10 @@ function renderChatHistory(skipAutoScroll = false) {
       frag.appendChild(buildDayDivider(item.ts));
       lastDayKey = dk;
     }
-    if (!unreadDividerInserted && resumeSeq !== null && typeof item.seq === 'number' && item.seq > resumeSeq && item.from !== state.selfId) {
+    const isFirstUnread = state.firstUnreadMsgId
+      ? item.id === state.firstUnreadMsgId
+      : (resumeSeq !== null && typeof item.seq === 'number' && item.seq > resumeSeq && item.from !== state.selfId);
+    if (!unreadDividerInserted && isFirstUnread) {
       const uDiv = document.createElement('div');
       uDiv.className = 'chat-unread-divider';
       uDiv.innerHTML = '<span>YENİ MESAJLAR</span>';
@@ -6090,28 +6202,39 @@ function updateReadProgressFromViewport() {
   if (!el || el.clientHeight <= 0) return;
   const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 80;
   if (nearBottom) {
-    markChannelRead(state.groupId, state.activeTextChannelId, state.latestSeq || 0);
+    const lastMsg = state.chatMessages[state.chatMessages.length - 1];
+    const seq = lastMsg?.seq ?? state.latestSeq ?? 0;
+    markChannelRead(state.groupId, state.activeTextChannelId, seq, true, lastMsg?.id || null);
+    state.resumeAfterSeq = seq;
+    state.firstUnreadMsgId = null;
     clearChannelUnread(state.groupId, state.activeTextChannelId);
     return;
   }
-  const viewBottom = el.scrollTop + el.clientHeight + 24;
+  const elRect = el.getBoundingClientRect();
+  const visibleBottomY = elRect.bottom + 12;
   let maxVisibleSeq = -1;
+  let maxVisibleId = null;
   const rows = el.querySelectorAll('.chat-msg[data-seq]');
   for (const row of rows) {
-    if (row.offsetTop + Math.min(row.offsetHeight, 36) <= viewBottom) {
+    const rRect = row.getBoundingClientRect();
+    if (rRect.top + Math.min(rRect.height, 32) <= visibleBottomY) {
       const s = Number(row.dataset.seq);
-      if (Number.isFinite(s) && s > maxVisibleSeq) maxVisibleSeq = s;
+      if (Number.isFinite(s) && s > maxVisibleSeq) {
+        maxVisibleSeq = s;
+        maxVisibleId = row.dataset.msgId || null;
+      }
     }
   }
   if (maxVisibleSeq >= 0) {
     const prev = getLastReadSeq(state.groupId, state.activeTextChannelId);
     if (prev === null || maxVisibleSeq > prev) {
-      markChannelRead(state.groupId, state.activeTextChannelId, maxVisibleSeq);
+      markChannelRead(state.groupId, state.activeTextChannelId, maxVisibleSeq, true, maxVisibleId);
       const remaining = state.chatMessages.filter(
         (m) => typeof m.seq === 'number' && m.seq > maxVisibleSeq && m.from !== state.selfId
       ).length;
       const key = `${state.groupId}:${state.activeTextChannelId}`;
       if (remaining === 0) {
+        state.firstUnreadMsgId = null;
         clearChannelUnread(state.groupId, state.activeTextChannelId);
       } else {
         const cur = state.unreadByChannel.get(key) || { count: remaining, mentions: 0 };
@@ -6127,12 +6250,31 @@ function updateReadProgressFromViewport() {
 function positionChatScrollAfterRender() {
   const unreadDiv = els.chatMsgs.querySelector('.chat-unread-divider');
   if (unreadDiv) {
-    els.chatMsgs.scrollTop = Math.max(0, unreadDiv.offsetTop - 52);
-    updateReadProgressFromViewport();
+    const alignToUnread = () => {
+      const el = els.chatMsgs;
+      const div = el?.querySelector('.chat-unread-divider');
+      if (!el || !div) return;
+      const elRect = el.getBoundingClientRect();
+      const divRect = div.getBoundingClientRect();
+      const targetTop = Math.max(0, el.scrollTop + (divRect.top - elRect.top) - 36);
+      el.scrollTop = targetTop;
+    };
+    alignToUnread();
+    requestAnimationFrame(() => {
+      alignToUnread();
+      requestAnimationFrame(() => {
+        alignToUnread();
+        setTimeout(() => updateReadProgressFromViewport(), 450);
+      });
+    });
   } else {
     scrollChatToBottom();
     if (state.groupId && state.activeTextChannelId) {
-      markChannelRead(state.groupId, state.activeTextChannelId, state.latestSeq || 0);
+      const lastMsg = state.chatMessages[state.chatMessages.length - 1];
+      const seq = lastMsg?.seq ?? state.latestSeq ?? 0;
+      markChannelRead(state.groupId, state.activeTextChannelId, seq, true, lastMsg?.id || null);
+      state.resumeAfterSeq = seq;
+      state.firstUnreadMsgId = null;
       clearChannelUnread(state.groupId, state.activeTextChannelId);
     }
   }
@@ -7690,6 +7832,9 @@ function bindEvents() {
 }
 
 (async function boot() {
+  document.querySelectorAll('#msg-ctx-quick-reacts .quick-react-btn[data-emoji]').forEach((btn) => {
+    if (btn.dataset.emoji) btn.innerHTML = twemojiImgHtml(btn.dataset.emoji);
+  });
   syncProfileUI(false);
   updateControlsUI();
   bindEvents();

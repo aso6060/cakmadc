@@ -751,6 +751,170 @@ mod win_native {
         else { name.to_string() }
     }
 
+    #[windows::core::implement(
+        windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler,
+        windows::Win32::System::Com::IAgileObject
+    )]
+    struct LoopbackActivationHandler {
+        state: std::sync::Arc<(
+            std::sync::Mutex<Option<windows::core::Result<windows::Win32::Media::Audio::IAudioClient>>>,
+            std::sync::Condvar,
+        )>,
+    }
+
+    impl windows::Win32::System::Com::IAgileObject_Impl for LoopbackActivationHandler_Impl {}
+
+    impl windows::Win32::Media::Audio::IActivateAudioInterfaceCompletionHandler_Impl
+        for LoopbackActivationHandler_Impl
+    {
+        fn ActivateCompleted(
+            &self,
+            activateoperation: windows::core::Ref<
+                windows::Win32::Media::Audio::IActivateAudioInterfaceAsyncOperation,
+            >,
+        ) -> windows::core::Result<()> {
+            use windows::core::Interface;
+            use windows::Win32::Media::Audio::IAudioClient;
+
+            let res: windows::core::Result<IAudioClient> = (|| unsafe {
+                let op = activateoperation.ok()?;
+                let mut hr = windows::core::HRESULT(0);
+                let mut unk: Option<windows::core::IUnknown> = None;
+                op.GetActivateResult(&mut hr, &mut unk)?;
+                hr.ok()?;
+                let unk = unk.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_POINTER))?;
+                unk.cast::<IAudioClient>()
+            })();
+
+            let (lock, cvar) = &*self.state;
+            if let Ok(mut guard) = lock.lock() {
+                *guard = Some(res);
+                cvar.notify_all();
+            }
+            Ok(())
+        }
+    }
+
+    /// Windows 10 20348+ / Windows 11 WASAPI Process-Excluded Loopback:
+    /// Captures all desktop/game/browser audio EXCEPT CakmaDC and its WebView2 child processes,
+    /// so voice chat peers watching the stream never hear their own voice echoed back.
+    pub(crate) unsafe fn activate_process_excluded_loopback(
+        target_pid: u32,
+    ) -> Result<(windows::Win32::Media::Audio::IAudioClient, usize, u32, u16, bool), String> {
+        use std::mem::{size_of, ManuallyDrop};
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+        use windows::core::Interface;
+        use windows::Win32::Media::Audio::{
+            ActivateAudioInterfaceAsync, IActivateAudioInterfaceCompletionHandler, IAudioClient,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM,
+            AUDCLNT_STREAMFLAGS_LOOPBACK, AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+            AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
+            AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
+        };
+        use windows::Win32::System::Com::StructuredStorage::{
+            PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
+        };
+        use windows::Win32::System::Com::BLOB;
+        use windows::Win32::System::Variant::VT_BLOB;
+
+        let mut act_params = AUDIOCLIENT_ACTIVATION_PARAMS {
+            ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
+            Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
+                ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
+                    TargetProcessId: target_pid,
+                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                },
+            },
+        };
+
+        // ManuallyDrop prevents PropVariantClear from attempting CoTaskMemFree on stack memory.
+        let prop_var = ManuallyDrop::new(PROPVARIANT {
+            Anonymous: PROPVARIANT_0 {
+                Anonymous: ManuallyDrop::new(PROPVARIANT_0_0 {
+                    vt: VT_BLOB,
+                    wReserved1: 0,
+                    wReserved2: 0,
+                    wReserved3: 0,
+                    Anonymous: PROPVARIANT_0_0_0 {
+                        blob: BLOB {
+                            cbSize: size_of::<AUDIOCLIENT_ACTIVATION_PARAMS>() as u32,
+                            pBlobData: &mut act_params as *mut AUDIOCLIENT_ACTIVATION_PARAMS as *mut u8,
+                        },
+                    },
+                }),
+            },
+        });
+
+        let state = Arc::new((Mutex::new(None), Condvar::new()));
+        let handler: IActivateAudioInterfaceCompletionHandler = LoopbackActivationHandler {
+            state: state.clone(),
+        }
+        .into();
+
+        let _async_op = ActivateAudioInterfaceAsync(
+            VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK,
+            &IAudioClient::IID,
+            Some(&*prop_var as *const PROPVARIANT),
+            &handler,
+        )
+        .map_err(|e| format!("Process loopback başlatılamadı: {e}"))?;
+
+        let (lock, cvar) = &*state;
+        let mut guard = lock.lock().map_err(|_| "Process loopback kilit hatası".to_string())?;
+        let wait_res = cvar
+            .wait_timeout_while(guard, Duration::from_secs(3), |slot| slot.is_none())
+            .map_err(|_| "Process loopback bekleme hatası".to_string())?;
+        guard = wait_res.0;
+        let audio_client = guard
+            .take()
+            .ok_or_else(|| "Process loopback zaman aşımı".to_string())?
+            .map_err(|e| format!("Process loopback aktivasyon hatası: {e}"))?;
+
+        // VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK does not implement GetMixFormat();
+        // initialize directly with 48kHz 16-bit stereo PCM.
+        let channels: u16 = 2;
+        let src_rate: u32 = 48_000;
+        let bits: u16 = 16;
+        let block_align: u16 = channels * (bits / 8);
+        let wf = WAVEFORMATEX {
+            wFormatTag: WAVE_FORMAT_PCM as u16,
+            nChannels: channels,
+            nSamplesPerSec: src_rate,
+            nAvgBytesPerSec: src_rate * (block_align as u32),
+            nBlockAlign: block_align,
+            wBitsPerSample: bits,
+            cbSize: 0,
+        };
+
+        let init_plain = audio_client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            400_000, // 40ms
+            0,
+            &wf,
+            None,
+        );
+        if init_plain.is_err() {
+            audio_client
+                .Initialize(
+                    AUDCLNT_SHAREMODE_SHARED,
+                    AUDCLNT_STREAMFLAGS_LOOPBACK
+                        | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM
+                        | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
+                    400_000,
+                    0,
+                    &wf,
+                    None,
+                )
+                .map_err(|e| format!("Process loopback Initialize hatası: {e}"))?;
+        }
+
+        Ok((audio_client, channels as usize, src_rate, bits, false))
+    }
+
     pub fn run_wasapi_loopback(app: tauri::AppHandle, running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         use tauri::Emitter;
@@ -774,45 +938,54 @@ mod win_native {
             }
             let _com_guard = ComGuard;
 
-            let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                .map_err(|e| format!("WASAPI enumerator hatası: {e}"))?;
-            let device = enumerator
-                .GetDefaultAudioEndpoint(eRender, eConsole)
-                .map_err(|e| format!("Varsayılan ses aygıtı bulunamadı: {e}"))?;
-            let audio_client: IAudioClient = device
-                .Activate(CLSCTX_ALL, None)
-                .map_err(|e| format!("IAudioClient başlatılamadı: {e}"))?;
+            // Prefer Process-Excluded Loopback (Windows 10 20348+ / Windows 11) so CakmaDC's own
+            // voice chat output is excluded and stream viewers never hear their own voice echoed back.
+            // Falls back automatically to standard endpoint loopback on older Windows builds.
+            let (audio_client, channels, src_rate, bits, is_float) =
+                match activate_process_excluded_loopback(std::process::id()) {
+                    Ok(res) => res,
+                    Err(_) => {
+                        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                            .map_err(|e| format!("WASAPI enumerator hatası: {e}"))?;
+                        let device = enumerator
+                            .GetDefaultAudioEndpoint(eRender, eConsole)
+                            .map_err(|e| format!("Varsayılan ses aygıtı bulunamadı: {e}"))?;
+                        let client: IAudioClient = device
+                            .Activate(CLSCTX_ALL, None)
+                            .map_err(|e| format!("IAudioClient başlatılamadı: {e}"))?;
 
-            let mix_ptr: *mut WAVEFORMATEX = audio_client
-                .GetMixFormat()
-                .map_err(|e| format!("Ses formatı okunamadı: {e}"))?;
-            if mix_ptr.is_null() {
-                return Err("Ses formatı boş döndü".into());
-            }
+                        let mix_ptr: *mut WAVEFORMATEX = client
+                            .GetMixFormat()
+                            .map_err(|e| format!("Ses formatı okunamadı: {e}"))?;
+                        if mix_ptr.is_null() {
+                            return Err("Ses formatı boş döndü".into());
+                        }
 
-            let wf = std::ptr::read_unaligned(mix_ptr);
-            let channels = (wf.nChannels as usize).max(1);
-            let src_rate = (wf.nSamplesPerSec as u32).max(8000);
-            let bits = wf.wBitsPerSample;
-            let mut is_float = wf.wFormatTag == 3;
-            if wf.wFormatTag == 0xFFFE && wf.cbSize >= 22 {
-                let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
-                let sub = ext.SubFormat;
-                if sub.data1 == 3 {
-                    is_float = true;
-                }
-            }
+                        let wf = std::ptr::read_unaligned(mix_ptr);
+                        let ch = (wf.nChannels as usize).max(1);
+                        let sr = (wf.nSamplesPerSec as u32).max(8000);
+                        let b = wf.wBitsPerSample;
+                        let mut flt = wf.wFormatTag == 3;
+                        if wf.wFormatTag == 0xFFFE && wf.cbSize >= 22 {
+                            let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+                            if ext.SubFormat.data1 == 3 {
+                                flt = true;
+                            }
+                        }
 
-            let init_res = audio_client.Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                400_000, // 40ms
-                0,
-                mix_ptr,
-                None,
-            );
-            CoTaskMemFree(Some(mix_ptr as *const c_void));
-            init_res.map_err(|e| format!("WASAPI Loopback başlatılamadı: {e}"))?;
+                        let init_res = client.Initialize(
+                            AUDCLNT_SHAREMODE_SHARED,
+                            AUDCLNT_STREAMFLAGS_LOOPBACK,
+                            400_000, // 40ms
+                            0,
+                            mix_ptr,
+                            None,
+                        );
+                        CoTaskMemFree(Some(mix_ptr as *const c_void));
+                        init_res.map_err(|e| format!("WASAPI Loopback başlatılamadı: {e}"))?;
+                        (client, ch, sr, b, flt)
+                    }
+                };
 
             let capture: IAudioCaptureClient = audio_client
                 .GetService()
@@ -1869,4 +2042,36 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("ÇakmaDC başlatılamadı");
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::win_native;
+    use windows::Win32::Media::Audio::IAudioCaptureClient;
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+
+    #[test]
+    fn process_excluded_loopback_activates_and_starts() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let res = win_native::activate_process_excluded_loopback(std::process::id());
+            match res {
+                Ok((client, channels, rate, bits, is_float)) => {
+                    println!(
+                        "PROCESS_LOOPBACK_EXCLUDE OK: channels={channels} rate={rate} bits={bits} is_float={is_float}"
+                    );
+                    let cap: IAudioCaptureClient = client.GetService().expect("GetService IAudioCaptureClient");
+                    client.Start().expect("IAudioClient::Start");
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let _ = cap.GetNextPacketSize().expect("GetNextPacketSize");
+                    client.Stop().expect("IAudioClient::Stop");
+                }
+                Err(e) => {
+                    CoUninitialize();
+                    panic!("activate_process_excluded_loopback failed: {e}");
+                }
+            }
+            CoUninitialize();
+        }
+    }
 }

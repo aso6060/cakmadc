@@ -658,6 +658,7 @@ input[type="range"]::-webkit-slider-thumb:hover {
   animation: fadeIn 0.12s ease;
 }
 .chat-messages {
+  position: relative;
   flex: 1; overflow-y: auto; padding: 16px 18px;
   display: flex; flex-direction: column; gap: 12px; contain: layout style paint;
 }
@@ -2236,3 +2237,61 @@ body.app-hidden *::after {
   color: #f3f5fc;
 }
 .stream-quality-quick.hidden { display: none !important; }
+
+/* Twemoji modern flat vector emojis + Jumbo single emoji */
+img.twemoji {
+  width: 1.3em;
+  height: 1.3em;
+  vertical-align: -0.24em;
+  margin: 0 0.06em;
+  display: inline-block;
+  object-fit: contain;
+  user-select: none;
+  pointer-events: none;
+}
+.chat-msg-text.emoji-jumbo-single {
+  font-size: 46px;
+  line-height: 1.15;
+  padding: 4px 0 2px;
+}
+.chat-msg-text.emoji-jumbo-single img.twemoji {
+  width: 52px;
+  height: 52px;
+  vertical-align: middle;
+  margin: 0;
+}
+.chat-msg-text.emoji-jumbo {
+  font-size: 32px;
+  line-height: 1.2;
+  padding: 2px 0;
+}
+.chat-msg-text.emoji-jumbo img.twemoji {
+  width: 36px;
+  height: 36px;
+  vertical-align: middle;
+  margin: 0 2px;
+}
+.emoji-item-btn img.twemoji {
+  width: 24px;
+  height: 24px;
+  margin: 0;
+  vertical-align: middle;
+}
+.emoji-cat-btn img.twemoji {
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  vertical-align: middle;
+}
+.quick-react-btn img.twemoji {
+  width: 19px;
+  height: 19px;
+  margin: 0;
+  vertical-align: middle;
+}
+.chat-react-pill img.twemoji {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  vertical-align: middle;
+}
