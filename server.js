@@ -834,7 +834,7 @@ function createSeseGelServer(options = {}) {
         idBuf.copy(out, 5);
         buf.copy(out, 5 + idBuf.length, 4);
 
-        const maxBuf = magic === 'CDV1' ? 768 * 1024 : magic === 'CDS1' ? 65536 : 16384;
+        const maxBuf = magic === 'CDV1' ? 768 * 1024 : magic === 'CDS1' ? 131072 : 65536;
         const vSrv = selfConn.voiceServerId;
         const vCh = selfConn.voiceChannelId;
         for (const [id, m] of liveUsers.entries()) {

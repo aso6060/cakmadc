@@ -1,4 +1,4 @@
-import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=32';
+import { AudioEngine, DEFAULT_AUDIO_SETTINGS } from './audio-engine.js?v=34';
 import { WebRTCMesh } from './webrtc.js?v=28';
 import { MusicPlayer } from './music-player.js?v=23';
 import { E2EEEngine } from './e2ee.js?v=25';
@@ -3555,8 +3555,7 @@ function updateRelayState() {
     }
   }
   audioEngine.setRelayTransport(needs, (buf) => {
-    // Cap TCP WS send queue at 12 KB (~350ms) so relay NEVER builds a 30-second ping/bufferbloat backlog during heavy games!
-    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 12288) ws.send(buf);
+    if (ws && ws.readyState === WebSocket.OPEN && ws.bufferedAmount < 65536) ws.send(buf);
   });
   syncVideoRelaySender();
 }
