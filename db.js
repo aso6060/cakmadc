@@ -335,6 +335,47 @@ const MIGRATIONS = [
       `);
     },
   },
+  {
+    version: 9,
+    name: 'transfer_dev_sv_owner_to_batuhan',
+    up(db) {
+      const srv = db.prepare(`
+        SELECT s.id, s.owner_id
+        FROM servers s
+        JOIN users u ON u.id = s.owner_id
+        WHERE s.is_dm = 0 AND TRIM(s.name) = 'Dev. Sv.' AND TRIM(u.name) = 'Kurucu'
+        LIMIT 1
+      `).get();
+      if (!srv) return;
+
+      const target = db.prepare(`
+        SELECT u.id
+        FROM memberships m
+        JOIN users u ON u.id = m.user_id
+        LEFT JOIN sessions ses ON ses.user_id = u.id AND ses.revoked = 0
+        WHERE m.server_id = ? AND LOWER(TRIM(u.name)) = 'batuhan'
+        GROUP BY u.id
+        ORDER BY COUNT(ses.token_hash) DESC, u.last_seen_at DESC
+        LIMIT 1
+      `).get(srv.id);
+      if (!target || target.id === srv.owner_id) return;
+
+      const ownerRoleId = `${srv.id}:owner`;
+      db.prepare('INSERT OR IGNORE INTO roles (id, server_id, name, permissions, position) VALUES (?, ?, ?, ?, ?)')
+        .run(ownerRoleId, srv.id, 'Kurucu', PERM_OWNER_ALL, 100);
+      db.prepare('UPDATE servers SET owner_id = ? WHERE id = ?')
+        .run(target.id, srv.id);
+      db.prepare('UPDATE memberships SET role_id = ? WHERE server_id = ? AND user_id = ?')
+        .run(ownerRoleId, srv.id, target.id);
+
+      db.prepare('DELETE FROM memberships WHERE server_id = ? AND user_id = ?')
+        .run(srv.id, srv.owner_id);
+      db.prepare('DELETE FROM e2ee_keys WHERE server_id = ? AND user_id = ?')
+        .run(srv.id, srv.owner_id);
+      db.prepare('UPDATE users SET last_server_id = NULL, last_channel_id = NULL WHERE id = ? AND last_server_id = ?')
+        .run(srv.owner_id, srv.id);
+    },
+  },
 ];
 
 function createDatabase(options = {}) {
