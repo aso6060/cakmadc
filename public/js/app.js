@@ -5558,7 +5558,7 @@ const EMOJI_CATEGORIES = [
   },
 ];
 
-let emojiPickerCategory = 'all';
+let emojiPickerCategory = 'smileys';
 let recentEmojis = (() => {
   try {
     const raw = localStorage.getItem(STORAGE_RECENT_EMOJIS);
@@ -5598,7 +5598,7 @@ function insertEmojiIntoChat(emoji) {
 function renderEmojiCategoryBar() {
   const frag = document.createDocumentFragment();
   const cats = [
-    { id: 'all', icon: '🕒', title: 'Tümü & Son Kullanılanlar' },
+    { id: 'recent', icon: '🕒', title: 'Son Kullanılanlar' },
     ...EMOJI_CATEGORIES.map((c) => ({ id: c.id, icon: c.icon, title: c.label })),
   ];
   for (const c of cats) {
@@ -5663,15 +5663,17 @@ function renderEmojiGrid() {
     } else {
       appendSection(`Arama Sonuçları (${matched.length})`, matched);
     }
-  } else if (emojiPickerCategory === 'all') {
+  } else if (emojiPickerCategory === 'recent') {
     if (recentEmojis.length > 0) {
       appendSection('Son Kullanılanlar', recentEmojis);
-    }
-    for (const cat of EMOJI_CATEGORIES) {
-      appendSection(cat.label, cat.items);
+    } else {
+      const empty = document.createElement('div');
+      empty.className = 'emoji-empty';
+      empty.textContent = 'Henüz son kullanılan emojin yok.';
+      frag.appendChild(empty);
     }
   } else {
-    const cat = EMOJI_CATEGORIES.find((c) => c.id === emojiPickerCategory);
+    const cat = EMOJI_CATEGORIES.find((c) => c.id === emojiPickerCategory) || EMOJI_CATEGORIES[0];
     if (cat) appendSection(cat.label, cat.items);
   }
 
@@ -5682,18 +5684,23 @@ function renderEmojiGrid() {
 function toggleEmojiPicker(forceState = null, reactionTargetMsgId = null) {
   const isHidden = els.emojiPicker.classList.contains('hidden');
   const nextOpen = forceState !== null ? Boolean(forceState) : isHidden;
-  state.emojiPickerTargetMsgId = nextOpen ? reactionTargetMsgId : null;
-  els.emojiPicker.classList.toggle('hidden', !nextOpen);
-  els.chatEmojiBtn.classList.toggle('active', nextOpen && !reactionTargetMsgId);
-  if (nextOpen) {
-    closeAllContextMenus();
-    els.emojiSearchIn.placeholder = reactionTargetMsgId
-      ? 'Tepki emojisi ara (ör. gül, kalp, ateş)...'
-      : 'Emoji ara (ör. gül, kalp, ateş, oyun)...';
-    renderEmojiCategoryBar();
-    renderEmojiGrid();
-    els.emojiSearchIn.focus();
+  if (!nextOpen) {
+    closeEmojiPicker();
+    return;
   }
+  state.emojiPickerTargetMsgId = reactionTargetMsgId;
+  if (emojiPickerCategory === 'recent' && recentEmojis.length === 0) {
+    emojiPickerCategory = EMOJI_CATEGORIES[0].id;
+  }
+  els.emojiPicker.classList.remove('hidden');
+  els.chatEmojiBtn.classList.toggle('active', !reactionTargetMsgId);
+  closeAllContextMenus();
+  els.emojiSearchIn.placeholder = reactionTargetMsgId
+    ? 'Tepki emojisi ara (ör. gül, kalp, ateş)...'
+    : 'Emoji ara (ör. gül, kalp, ateş, oyun)...';
+  renderEmojiCategoryBar();
+  renderEmojiGrid();
+  els.emojiSearchIn.focus();
 }
 
 function closeEmojiPicker() {
@@ -5702,6 +5709,9 @@ function closeEmojiPicker() {
     els.emojiPicker.classList.add('hidden');
     els.chatEmojiBtn.classList.remove('active');
   }
+  els.emojiGridWrap?.replaceChildren();
+  els.emojiCatBar?.replaceChildren();
+  if (els.emojiSearchIn) els.emojiSearchIn.value = '';
 }
 
 function resolveAttachmentUrl(url) {
