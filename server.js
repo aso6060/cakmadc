@@ -615,20 +615,66 @@ function createSeseGelServer(options = {}) {
     });
   });
 
-  app.get('/api/ice-config', (_req, res) => {
+  let cachedCfIce = null;
+  let cachedCfIceUntil = 0;
+
+  async function getCloudflareTurnServers() {
+    const keyId = String(process.env.CF_TURN_KEY_ID || '').trim();
+    const apiToken = String(process.env.CF_TURN_API_TOKEN || '').trim();
+    if (!keyId || !apiToken) return null;
+    const now = Date.now();
+    if (cachedCfIce && now < cachedCfIceUntil) return cachedCfIce;
+    try {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 5000);
+      const r = await fetch(
+        `https://rtc.live.cloudflare.com/v1/turn/keys/${encodeURIComponent(keyId)}/credentials/generate-ice-servers`,
+        {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ ttl: 86400 }),
+          signal: ctrl.signal,
+        }
+      );
+      clearTimeout(t);
+      if (!r.ok) return cachedCfIce || null;
+      const data = await r.json();
+      const raw = data?.iceServers;
+      const list = Array.isArray(raw) ? raw : (raw && typeof raw === 'object' ? [raw] : null);
+      if (list && list.length > 0) {
+        cachedCfIce = list;
+        cachedCfIceUntil = now + 12 * 3600 * 1000;
+        return list;
+      }
+    } catch {}
+    return cachedCfIce || null;
+  }
+
+  app.get('/api/ice-config', async (_req, res) => {
     const iceServers = [
       { urls: 'stun:stun.cloudflare.com:3478' },
       { urls: 'stun:stun.l.google.com:19302' },
       { urls: 'stun:stun1.l.google.com:19302' },
       { urls: 'stun:stun.nextcloud.com:443' },
     ];
+    const cfServers = await getCloudflareTurnServers();
+    if (cfServers) {
+      for (const s of cfServers) iceServers.push(s);
+    }
     if (process.env.TURN_URL) {
       const t = { urls: process.env.TURN_URL.split(',').map((u) => u.trim()).filter(Boolean) };
       if (process.env.TURN_USER) t.username = process.env.TURN_USER;
       if (process.env.TURN_PASS) t.credential = process.env.TURN_PASS;
       iceServers.push(t);
     }
-    res.json({ iceServers, maxPeersPerChannel: MAX_PEERS_PER_CHANNEL });
+    res.json({
+      iceServers,
+      turnEnabled: Boolean(cfServers || process.env.TURN_URL),
+      maxPeersPerChannel: MAX_PEERS_PER_CHANNEL,
+    });
   });
 
   app.get('/davet/:code', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'index.html')));
