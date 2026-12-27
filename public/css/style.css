@@ -417,6 +417,13 @@ input[type="range"]::-webkit-slider-thumb:hover {
 .voice-media-btn:active { transform: scale(0.95); }
 .voice-media-btn.active-on { background: rgba(45,212,167,0.2); border-color: rgba(45,212,167,0.45); color: #a7f3d0; }
 .voice-sys-audio-btn { width: 100%; }
+.voice-audio-src-select {
+  width: 100%; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--border);
+  background: rgba(15, 18, 26, 0.85); color: var(--text); font-size: 11.5px;
+  font-weight: 600; font-family: inherit; cursor: pointer; outline: none;
+}
+.voice-audio-src-select:hover { border-color: rgba(45, 212, 167, 0.45); }
+.voice-audio-src-select option { background: #141722; color: var(--text); }
 .toast.clickable { pointer-events: auto; cursor: pointer; text-decoration: underline dotted rgba(167, 243, 208, 0.55); }
 .toast.clickable:hover { filter: brightness(1.12); }
 

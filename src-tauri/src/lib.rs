@@ -175,6 +175,22 @@ struct ResourceSnapshot {
     processes: Vec<ProcessMetric>,
 }
 
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct AudioAppInfo {
+    pid: u32,
+    exe: String,
+    label: String,
+    active: bool,
+}
+
+#[derive(Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SystemAudioStatus {
+    mode: String,
+    target_pid: u32,
+}
+
 fn parse_invite_from_arg(arg: &str) -> Option<String> {
     let lower = arg.trim().to_lowercase();
     let rest = if lower.starts_with("cakmadc://") {
@@ -228,7 +244,7 @@ fn pc_backup_file_path() -> Result<PathBuf, String> {
 
 #[cfg(windows)]
 mod win_native {
-    use super::{ProcessMetric, ResourceSnapshot};
+    use super::{AudioAppInfo, ProcessMetric, ResourceSnapshot, SystemAudioStatus};
     use std::collections::{HashMap, HashSet};
     use std::ffi::c_void;
     use std::mem::{size_of, zeroed};
@@ -795,11 +811,296 @@ mod win_native {
         }
     }
 
-    /// Windows 10 20348+ / Windows 11 WASAPI Process-Excluded Loopback:
-    /// Captures all desktop/game/browser audio EXCEPT CakmaDC and its WebView2 child processes,
-    /// so voice chat peers watching the stream never hear their own voice echoed back.
-    pub(crate) unsafe fn activate_process_excluded_loopback(
+    struct ScopedCom(bool);
+    impl ScopedCom {
+        unsafe fn init() -> Self {
+            use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // S_OK or S_FALSE: we initialized COM on this thread and must CoUninitialize.
+            // RPC_E_CHANGED_MODE: COM is already initialized (e.g. STA) — usable, do not uninit.
+            Self(hr.is_ok())
+        }
+    }
+    impl Drop for ScopedCom {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    windows::Win32::System::Com::CoUninitialize();
+                }
+            }
+        }
+    }
+
+    fn collect_own_process_tree() -> (HashSet<u32>, Vec<(u32, u32, String)>) {
+        let self_pid = std::process::id();
+        let mut all_procs: Vec<(u32, u32, String)> = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap != INVALID_HANDLE_VALUE && snap != 0 {
+                let mut pe: ProcessEntry32W = zeroed();
+                pe.dw_size = size_of::<ProcessEntry32W>() as u32;
+                if Process32FirstW(snap, &mut pe) != 0 {
+                    loop {
+                        let end = pe.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(pe.sz_exe_file.len());
+                        all_procs.push((
+                            pe.th32_process_id,
+                            pe.th32_parent_process_id,
+                            String::from_utf16_lossy(&pe.sz_exe_file[..end]),
+                        ));
+                        if Process32NextW(snap, &mut pe) == 0 {
+                            break;
+                        }
+                    }
+                }
+                CloseHandle(snap);
+            }
+        }
+        let mut tree: HashSet<u32> = HashSet::new();
+        tree.insert(self_pid);
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for (pid, ppid, name) in &all_procs {
+                if tree.contains(ppid) && !tree.contains(pid) && is_own_child_exe(name) {
+                    tree.insert(*pid);
+                    changed = true;
+                }
+            }
+        }
+        (tree, all_procs)
+    }
+
+    /// Enumerates non-expired render audio sessions on the default console endpoint.
+    /// Returns `(pid, is_active)` pairs directly from Windows `IAudioSessionManager2`.
+    unsafe fn enumerate_render_sessions() -> Vec<(u32, bool)> {
+        use windows::core::Interface;
+        use windows::Win32::Foundation::S_OK;
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, AudioSessionStateActive, AudioSessionStateExpired,
+            IAudioSessionControl2, IAudioSessionManager2, IMMDeviceEnumerator, MMDeviceEnumerator,
+        };
+        use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_ALL};
+
+        let mut out = Vec::new();
+        let Ok(enumerator) = CoCreateInstance::<_, IMMDeviceEnumerator>(&MMDeviceEnumerator, None, CLSCTX_ALL) else {
+            return out;
+        };
+        let Ok(device) = enumerator.GetDefaultAudioEndpoint(eRender, eConsole) else {
+            return out;
+        };
+        let Ok(mgr) = device.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None) else {
+            return out;
+        };
+        let Ok(sessions) = mgr.GetSessionEnumerator() else {
+            return out;
+        };
+        let count = sessions.GetCount().unwrap_or(0);
+        for i in 0..count {
+            let Ok(ctrl) = sessions.GetSession(i) else { continue };
+            let state = ctrl.GetState().unwrap_or(AudioSessionStateExpired);
+            if state == AudioSessionStateExpired {
+                continue;
+            }
+            let Ok(ctrl2) = ctrl.cast::<IAudioSessionControl2>() else { continue };
+            if ctrl2.IsSystemSoundsSession() == S_OK {
+                continue;
+            }
+            let pid = ctrl2.GetProcessId().unwrap_or(0);
+            if pid == 0 {
+                continue;
+            }
+            out.push((pid, state == AudioSessionStateActive));
+        }
+        out
+    }
+
+    /// Finds the exact WebView2 `audio.mojom.AudioService` PID that plays CakmaDC's voice chat.
+    /// Targeting this PID directly with `PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`
+    /// prevents Windows 11 AppContainer sandbox boundaries from leaking voice back into screen audio.
+    /// Returns `(pid, is_exact_audio_service)`.
+    pub(crate) fn find_own_audio_service_pid() -> (u32, bool) {
+        let self_pid = std::process::id();
+        let (own_tree, all_procs) = collect_own_process_tree();
+
+        let mut manager_pid: Option<u32> = None;
+        for (pid, ppid, name) in &all_procs {
+            if *pid == self_pid || !own_tree.contains(pid) {
+                continue;
+            }
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, *pid) };
+            if h == 0 {
+                continue;
+            }
+            let cmd = query_cmd_line(h).to_ascii_lowercase();
+            unsafe { CloseHandle(h); }
+            if cmd.contains("audio.mojom.audioservice") {
+                return (*pid, true);
+            }
+            if *ppid == self_pid
+                && name.eq_ignore_ascii_case("msedgewebview2.exe")
+                && !cmd.contains("--type=")
+            {
+                manager_pid = Some(*pid);
+            }
+        }
+
+        // Fallback: inspect live WASAPI audio sessions for any PID inside our process tree.
+        let sessions = unsafe {
+            let _com = ScopedCom::init();
+            enumerate_render_sessions()
+        };
+        let mut inactive_match: Option<u32> = None;
+        for (spid, active) in sessions {
+            if own_tree.contains(&spid) {
+                if active {
+                    return (spid, true);
+                }
+                if inactive_match.is_none() {
+                    inactive_match = Some(spid);
+                }
+            }
+        }
+        if let Some(pid) = inactive_match {
+            return (pid, true);
+        }
+
+        if let Some(mpid) = manager_pid {
+            return (mpid, false);
+        }
+        (self_pid, false)
+    }
+
+    fn friendly_audio_app_label(exe: &str) -> String {
+        let lower = exe.to_ascii_lowercase();
+        let known: &[(&str, &str)] = &[
+            ("cs2.exe", "Counter-Strike 2"),
+            ("csgo.exe", "CS:GO"),
+            ("valorant-win64-shipping.exe", "VALORANT"),
+            ("league of legends.exe", "League of Legends"),
+            ("leagueclientux.exe", "League of Legends"),
+            ("pathofexile.exe", "Path of Exile"),
+            ("pathofexilesteam.exe", "Path of Exile"),
+            ("pathofexile2.exe", "Path of Exile 2"),
+            ("pathofexile2steam.exe", "Path of Exile 2"),
+            ("gta5.exe", "Grand Theft Auto V"),
+            ("gta5_enhanced.exe", "Grand Theft Auto V"),
+            ("fivem_gtaprocess.exe", "FiveM"),
+            ("rdr2.exe", "Red Dead Redemption 2"),
+            ("fortniteclient-win64-shipping.exe", "Fortnite"),
+            ("r5apex.exe", "Apex Legends"),
+            ("dota2.exe", "Dota 2"),
+            ("rustclient.exe", "Rust"),
+            ("overwatch.exe", "Overwatch 2"),
+            ("rocketleague.exe", "Rocket League"),
+            ("tslgame.exe", "PUBG"),
+            ("eldenring.exe", "Elden Ring"),
+            ("cyberpunk2077.exe", "Cyberpunk 2077"),
+            ("bg3.exe", "Baldur's Gate 3"),
+            ("bg3_dx11.exe", "Baldur's Gate 3"),
+            ("minecraft.windows.exe", "Minecraft"),
+            ("javaw.exe", "Minecraft / Java"),
+            ("robloxplayerbeta.exe", "Roblox"),
+            ("chrome.exe", "Google Chrome"),
+            ("brave.exe", "Brave"),
+            ("msedge.exe", "Microsoft Edge"),
+            ("opera.exe", "Opera"),
+            ("opera_gx.exe", "Opera GX"),
+            ("firefox.exe", "Firefox"),
+            ("spotify.exe", "Spotify"),
+            ("vlc.exe", "VLC Media Player"),
+            ("mpc-hc64.exe", "MPC-HC"),
+            ("mpv.exe", "mpv"),
+            ("discord.exe", "Discord"),
+            ("steam.exe", "Steam"),
+            ("steamwebhelper.exe", "Steam"),
+            ("obs64.exe", "OBS Studio"),
+        ];
+        for (k, label) in known {
+            if lower == *k {
+                return (*label).to_string();
+            }
+        }
+        let stem = exe
+            .strip_suffix(".exe")
+            .or_else(|| exe.strip_suffix(".EXE"))
+            .unwrap_or(exe)
+            .replace('_', " ");
+        let mut chars = stem.chars();
+        match chars.next() {
+            Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+            None => exe.to_string(),
+        }
+    }
+
+    pub fn list_audio_apps() -> Vec<AudioAppInfo> {
+        let (own_tree, all_procs) = collect_own_process_tree();
+        let mut pid_to_exe: HashMap<u32, String> = HashMap::with_capacity(all_procs.len());
+        for (pid, _, name) in all_procs {
+            pid_to_exe.insert(pid, name);
+        }
+
+        let sessions = unsafe {
+            let _com = ScopedCom::init();
+            enumerate_render_sessions()
+        };
+
+        let mut by_label: HashMap<String, AudioAppInfo> = HashMap::new();
+        for (pid, active) in sessions {
+            if pid == 0 || own_tree.contains(&pid) {
+                continue;
+            }
+            let Some(exe) = pid_to_exe.get(&pid) else { continue };
+            let lower = exe.to_ascii_lowercase();
+            if lower == "audiodg.exe"
+                || lower == "svchost.exe"
+                || lower == "system"
+                || lower == "registry"
+                || lower == "idle"
+            {
+                continue;
+            }
+            if lower == "msedgewebview2.exe" {
+                let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+                if h != 0 {
+                    let cmd = query_cmd_line(h).to_ascii_lowercase();
+                    unsafe { CloseHandle(h); }
+                    if cmd.contains("sesegel") || cmd.contains("cakmadc") {
+                        continue;
+                    }
+                }
+            }
+            let label = friendly_audio_app_label(exe);
+            let key = label.to_ascii_lowercase();
+            let entry = AudioAppInfo {
+                pid,
+                exe: exe.clone(),
+                label,
+                active,
+            };
+            match by_label.get(&key) {
+                Some(prev) if prev.active && !entry.active => {}
+                _ => {
+                    by_label.insert(key, entry);
+                }
+            }
+        }
+
+        let mut list: Vec<AudioAppInfo> = by_label.into_values().collect();
+        list.sort_by(|a, b| {
+            b.active
+                .cmp(&a.active)
+                .then_with(|| a.label.to_ascii_lowercase().cmp(&b.label.to_ascii_lowercase()))
+        });
+        list
+    }
+
+    /// Windows 10 20348+ / Windows 11 WASAPI Process Loopback:
+    /// - `include_mode == false`: Captures all desktop/game/browser audio EXCEPT `target_pid` (our WebView2 AudioService),
+    ///   so voice chat peers watching the stream never hear their own voice echoed back.
+    /// - `include_mode == true`: Captures ONLY `target_pid` and its child processes (Discord/MicUp Per-App Audio).
+    pub(crate) unsafe fn activate_process_loopback(
         target_pid: u32,
+        include_mode: bool,
     ) -> Result<(windows::Win32::Media::Audio::IAudioClient, usize, u32, u16, bool), String> {
         use std::mem::{size_of, ManuallyDrop};
         use std::sync::{Arc, Condvar, Mutex};
@@ -812,6 +1113,7 @@ mod win_native {
             AUDIOCLIENT_ACTIVATION_PARAMS, AUDIOCLIENT_ACTIVATION_PARAMS_0,
             AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK, AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS,
             PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE,
             VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, WAVEFORMATEX, WAVE_FORMAT_PCM,
         };
         use windows::Win32::System::Com::StructuredStorage::{
@@ -820,12 +1122,18 @@ mod win_native {
         use windows::Win32::System::Com::BLOB;
         use windows::Win32::System::Variant::VT_BLOB;
 
+        let loopback_mode = if include_mode {
+            PROCESS_LOOPBACK_MODE_INCLUDE_TARGET_PROCESS_TREE
+        } else {
+            PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE
+        };
+
         let mut act_params = AUDIOCLIENT_ACTIVATION_PARAMS {
             ActivationType: AUDIOCLIENT_ACTIVATION_TYPE_PROCESS_LOOPBACK,
             Anonymous: AUDIOCLIENT_ACTIVATION_PARAMS_0 {
                 ProcessLoopbackParams: AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS {
                     TargetProcessId: target_pid,
-                    ProcessLoopbackMode: PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE,
+                    ProcessLoopbackMode: loopback_mode,
                 },
             },
         };
@@ -915,88 +1223,138 @@ mod win_native {
         Ok((audio_client, channels as usize, src_rate, bits, false))
     }
 
-    pub fn run_wasapi_loopback(app: tauri::AppHandle, running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    unsafe fn activate_legacy_loopback(
+    ) -> Result<(windows::Win32::Media::Audio::IAudioClient, usize, u32, u16, bool), String> {
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator,
+            AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, WAVEFORMATEX,
+            WAVEFORMATEXTENSIBLE,
+        };
+        use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_ALL};
+
+        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+            .map_err(|e| format!("WASAPI enumerator hatası: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eConsole)
+            .map_err(|e| format!("Varsayılan ses aygıtı bulunamadı: {e}"))?;
+        let client: IAudioClient = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("IAudioClient başlatılamadı: {e}"))?;
+
+        let mix_ptr: *mut WAVEFORMATEX = client
+            .GetMixFormat()
+            .map_err(|e| format!("Ses formatı okunamadı: {e}"))?;
+        if mix_ptr.is_null() {
+            return Err("Ses formatı boş döndü".into());
+        }
+
+        let wf = std::ptr::read_unaligned(mix_ptr);
+        let ch = (wf.nChannels as usize).max(1);
+        let sr = (wf.nSamplesPerSec as u32).max(8000);
+        let b = wf.wBitsPerSample;
+        let mut flt = wf.wFormatTag == 3;
+        if wf.wFormatTag == 0xFFFE && wf.cbSize >= 22 {
+            let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
+            if ext.SubFormat.data1 == 3 {
+                flt = true;
+            }
+        }
+
+        let init_res = client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            400_000, // 40ms
+            0,
+            mix_ptr,
+            None,
+        );
+        CoTaskMemFree(Some(mix_ptr as *const c_void));
+        init_res.map_err(|e| format!("WASAPI Loopback başlatılamadı: {e}"))?;
+        Ok((client, ch, sr, b, flt))
+    }
+
+    pub fn run_wasapi_loopback(
+        app: tauri::AppHandle,
+        running: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        target_pid: Option<u32>,
+    ) -> Result<(), String> {
         use std::sync::atomic::Ordering;
         use tauri::Emitter;
-        use windows::Win32::Media::Audio::{
-            eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDeviceEnumerator,
-            MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
-            WAVEFORMATEX, WAVEFORMATEXTENSIBLE,
-        };
-        use windows::Win32::System::Com::{
-            CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, CLSCTX_ALL,
-            COINIT_MULTITHREADED,
-        };
+        use windows::Win32::Media::Audio::IAudioCaptureClient;
 
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            struct ComGuard;
-            impl Drop for ComGuard {
-                fn drop(&mut self) {
-                    unsafe { CoUninitialize(); }
-                }
-            }
-            let _com_guard = ComGuard;
+            let _com_guard = ScopedCom::init();
 
-            // Prefer Process-Excluded Loopback (Windows 10 20348+ / Windows 11) so CakmaDC's own
-            // voice chat output is excluded and stream viewers never hear their own voice echoed back.
-            // Falls back automatically to standard endpoint loopback on older Windows builds.
-            let (audio_client, channels, src_rate, bits, is_float) =
-                match activate_process_excluded_loopback(std::process::id()) {
-                    Ok(res) => res,
-                    Err(_) => {
-                        let enumerator: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
-                            .map_err(|e| format!("WASAPI enumerator hatası: {e}"))?;
-                        let device = enumerator
-                            .GetDefaultAudioEndpoint(eRender, eConsole)
-                            .map_err(|e| format!("Varsayılan ses aygıtı bulunamadı: {e}"))?;
-                        let client: IAudioClient = device
-                            .Activate(CLSCTX_ALL, None)
-                            .map_err(|e| format!("IAudioClient başlatılamadı: {e}"))?;
+            // 1) If user selected a specific app (Discord/MicUp Per-App Audio), INCLUDE only that PID.
+            // 2) Otherwise EXCLUDE our exact WebView2 `audio.mojom.AudioService` PID so friends never hear echo.
+            // 3) Only on legacy Windows 10 (< 20348) fall back to standard endpoint loopback.
+            let mode: &'static str;
+            let mut active_target_pid: u32;
+            let mut exact_audio_svc: bool;
 
-                        let mix_ptr: *mut WAVEFORMATEX = client
-                            .GetMixFormat()
-                            .map_err(|e| format!("Ses formatı okunamadı: {e}"))?;
-                        if mix_ptr.is_null() {
-                            return Err("Ses formatı boş döndü".into());
+            let (mut audio_client, mut channels, mut src_rate, mut bits, mut is_float) =
+                if let Some(app_pid) = target_pid.filter(|&p| p > 0) {
+                    match activate_process_loopback(app_pid, true) {
+                        Ok(res) => {
+                            mode = "include";
+                            active_target_pid = app_pid;
+                            exact_audio_svc = true;
+                            res
                         }
-
-                        let wf = std::ptr::read_unaligned(mix_ptr);
-                        let ch = (wf.nChannels as usize).max(1);
-                        let sr = (wf.nSamplesPerSec as u32).max(8000);
-                        let b = wf.wBitsPerSample;
-                        let mut flt = wf.wFormatTag == 3;
-                        if wf.wFormatTag == 0xFFFE && wf.cbSize >= 22 {
-                            let ext = std::ptr::read_unaligned(mix_ptr as *const WAVEFORMATEXTENSIBLE);
-                            if ext.SubFormat.data1 == 3 {
-                                flt = true;
+                        Err(_) => {
+                            let (excl_pid, exact) = find_own_audio_service_pid();
+                            match activate_process_loopback(excl_pid, false) {
+                                Ok(res) => {
+                                    mode = "exclude";
+                                    active_target_pid = excl_pid;
+                                    exact_audio_svc = exact;
+                                    res
+                                }
+                                Err(_) => {
+                                    mode = "legacy";
+                                    active_target_pid = 0;
+                                    exact_audio_svc = false;
+                                    activate_legacy_loopback()?
+                                }
                             }
                         }
-
-                        let init_res = client.Initialize(
-                            AUDCLNT_SHAREMODE_SHARED,
-                            AUDCLNT_STREAMFLAGS_LOOPBACK,
-                            400_000, // 40ms
-                            0,
-                            mix_ptr,
-                            None,
-                        );
-                        CoTaskMemFree(Some(mix_ptr as *const c_void));
-                        init_res.map_err(|e| format!("WASAPI Loopback başlatılamadı: {e}"))?;
-                        (client, ch, sr, b, flt)
+                    }
+                } else {
+                    let (excl_pid, exact) = find_own_audio_service_pid();
+                    match activate_process_loopback(excl_pid, false) {
+                        Ok(res) => {
+                            mode = "exclude";
+                            active_target_pid = excl_pid;
+                            exact_audio_svc = exact;
+                            res
+                        }
+                        Err(_) => {
+                            mode = "legacy";
+                            active_target_pid = 0;
+                            exact_audio_svc = false;
+                            activate_legacy_loopback()?
+                        }
                     }
                 };
 
-            let capture: IAudioCaptureClient = audio_client
+            let mut capture: IAudioCaptureClient = audio_client
                 .GetService()
                 .map_err(|e| format!("IAudioCaptureClient alınamadı: {e}"))?;
             audio_client
                 .Start()
                 .map_err(|e| format!("WASAPI ses akışı başlatılamadı: {e}"))?;
 
+            let _ = app.emit(
+                "system-audio-status",
+                SystemAudioStatus {
+                    mode: mode.to_string(),
+                    target_pid: active_target_pid,
+                },
+            );
+
             const TARGET_RATE: u32 = 24_000;
             const FRAME_SAMPLES: usize = 960; // 40ms @ 24kHz
-            let step = src_rate as f64 / TARGET_RATE as f64;
+            let mut step = src_rate as f64 / TARGET_RATE as f64;
             let mut frac: f64 = 0.0;
             let mut prev_sample: f32 = 0.0;
             let mut out_buf: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES);
@@ -1004,8 +1362,47 @@ mod win_native {
             let mut hang_frames: u32 = 0;
             let mut was_sending = false;
             let mut mono_buf: Vec<f32> = Vec::with_capacity(2048);
+            let mut recheck_ticks: u32 = 0;
 
             while running.load(Ordering::Relaxed) {
+                // In exclude mode, re-verify WebView2's AudioService PID every ~2s so if it spawns
+                // lazily or restarts after capture began, we seamlessly hot-rebind without echo.
+                if mode == "exclude" {
+                    recheck_ticks = recheck_ticks.wrapping_add(1);
+                    if recheck_ticks >= 200 {
+                        recheck_ticks = 0;
+                        let (cur_pid, cur_exact) = find_own_audio_service_pid();
+                        if cur_exact && (cur_pid != active_target_pid || !exact_audio_svc) {
+                            if let Ok((nc, nch, nsr, nb, nflt)) = activate_process_loopback(cur_pid, false) {
+                                if let Ok(ncap) = nc.GetService::<IAudioCaptureClient>() {
+                                    if nc.Start().is_ok() {
+                                        let _ = audio_client.Stop();
+                                        audio_client = nc;
+                                        capture = ncap;
+                                        channels = nch;
+                                        src_rate = nsr;
+                                        bits = nb;
+                                        is_float = nflt;
+                                        step = src_rate as f64 / TARGET_RATE as f64;
+                                        frac = 0.0;
+                                        prev_sample = 0.0;
+                                        out_buf.clear();
+                                        active_target_pid = cur_pid;
+                                        exact_audio_svc = true;
+                                        let _ = app.emit(
+                                            "system-audio-status",
+                                            SystemAudioStatus {
+                                                mode: mode.to_string(),
+                                                target_pid: active_target_pid,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
                 let mut pkt_len = match capture.GetNextPacketSize() {
                     Ok(n) => n,
                     Err(_) => break,
@@ -1210,9 +1607,10 @@ mod win_native {
     pub fn dpapi_decrypt(cipher: &[u8]) -> Result<Vec<u8>, String> { Ok(cipher.to_vec()) }
     pub fn is_vk_down(_vk: i32) -> bool { false }
     pub fn open_url_in_browser(_url: &str) -> Result<(), String> { Err("Desteklenmiyor".into()) }
-    pub fn run_wasapi_loopback(_app: tauri::AppHandle, _running: std::sync::Arc<std::sync::atomic::AtomicBool>) -> Result<(), String> {
+    pub fn run_wasapi_loopback(_app: tauri::AppHandle, _running: std::sync::Arc<std::sync::atomic::AtomicBool>, _target_pid: Option<u32>) -> Result<(), String> {
         Err("WASAPI sadece Windows üzerinde desteklenir".into())
     }
+    pub fn list_audio_apps() -> Vec<super::AudioAppInfo> { vec![] }
     pub fn register_custom_protocols() {}
     pub fn detect_running_game() -> Option<String> { None }
     pub fn trim_working_set() {}
@@ -1488,7 +1886,11 @@ fn get_app_version(app: AppHandle) -> String {
 }
 
 #[tauri::command]
-fn start_system_audio_capture(app: AppHandle, sys_audio: State<'_, SystemAudioState>) -> Result<(), String> {
+fn start_system_audio_capture(
+    app: AppHandle,
+    sys_audio: State<'_, SystemAudioState>,
+    target_pid: Option<u32>,
+) -> Result<(), String> {
     let mut guard = sys_audio.0.lock().unwrap();
     if let Some(prev) = guard.take() {
         prev.store(false, Ordering::Relaxed);
@@ -1497,9 +1899,14 @@ fn start_system_audio_capture(app: AppHandle, sys_audio: State<'_, SystemAudioSt
     let running_thread = running.clone();
     *guard = Some(running);
     std::thread::spawn(move || {
-        let _ = win_native::run_wasapi_loopback(app, running_thread);
+        let _ = win_native::run_wasapi_loopback(app, running_thread, target_pid);
     });
     Ok(())
+}
+
+#[tauri::command]
+fn list_audio_apps() -> Vec<AudioAppInfo> {
+    win_native::list_audio_apps()
 }
 
 #[tauri::command]
@@ -2124,6 +2531,7 @@ pub fn run() {
             open_external_url,
             start_system_audio_capture,
             stop_system_audio_capture,
+            list_audio_apps,
             install_update
         ])
         .run(tauri::generate_context!())
@@ -2140,11 +2548,12 @@ mod tests {
     fn process_excluded_loopback_activates_and_starts() {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            let res = win_native::activate_process_excluded_loopback(std::process::id());
+            let (target_pid, exact) = win_native::find_own_audio_service_pid();
+            let res = win_native::activate_process_loopback(target_pid, false);
             match res {
                 Ok((client, channels, rate, bits, is_float)) => {
                     println!(
-                        "PROCESS_LOOPBACK_EXCLUDE OK: channels={channels} rate={rate} bits={bits} is_float={is_float}"
+                        "PROCESS_LOOPBACK_EXCLUDE OK: pid={target_pid} exact={exact} channels={channels} rate={rate} bits={bits} is_float={is_float}"
                     );
                     let cap: IAudioCaptureClient = client.GetService().expect("GetService IAudioCaptureClient");
                     client.Start().expect("IAudioClient::Start");
@@ -2154,7 +2563,35 @@ mod tests {
                 }
                 Err(e) => {
                     CoUninitialize();
-                    panic!("activate_process_excluded_loopback failed: {e}");
+                    panic!("activate_process_loopback(exclude) failed: {e}");
+                }
+            }
+            CoUninitialize();
+        }
+    }
+
+    #[test]
+    fn process_included_loopback_activates_and_starts() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let apps = win_native::list_audio_apps();
+            println!("AUDIO_APPS ({}): {:?}", apps.len(), apps.iter().map(|a| format!("{} [{} active={}]", a.label, a.pid, a.active)).collect::<Vec<_>>());
+            let target_pid = apps.first().map(|a| a.pid).unwrap_or_else(std::process::id);
+            let res = win_native::activate_process_loopback(target_pid, true);
+            match res {
+                Ok((client, channels, rate, bits, is_float)) => {
+                    println!(
+                        "PROCESS_LOOPBACK_INCLUDE OK: pid={target_pid} channels={channels} rate={rate} bits={bits} is_float={is_float}"
+                    );
+                    let cap: IAudioCaptureClient = client.GetService().expect("GetService IAudioCaptureClient");
+                    client.Start().expect("IAudioClient::Start");
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    let _ = cap.GetNextPacketSize().expect("GetNextPacketSize");
+                    client.Stop().expect("IAudioClient::Stop");
+                }
+                Err(e) => {
+                    CoUninitialize();
+                    panic!("activate_process_loopback(include) failed: {e}");
                 }
             }
             CoUninitialize();

@@ -592,6 +592,8 @@ const state = {
   screenOn: false,
   shareSystemAudio: true,
   nativeSystemAudioRunning: false,
+  screenAudioTargetPid: null,
+  legacyAudioWarned: false,
   speaking: false,
   micReady: false,
   localCamStream: null,
@@ -702,7 +704,7 @@ const els = {
   btnAddCh: $('btn-toggle-add-channel'), addChForm: $('add-channel-form'), addChIn: $('add-channel-input'),
   chList: $('channel-list'), voiceBar: $('voice-status-bar'), voicePing: $('voice-status-ping'),
   voiceChSub: $('voice-status-channel'), btnLeaveVoice: $('btn-disconnect-voice'),
-  btnCam: $('btn-camera'), btnScreen: $('btn-screen'), btnScreenAudio: $('btn-screen-audio'),
+  btnCam: $('btn-camera'), btnScreen: $('btn-screen'), btnScreenAudio: $('btn-screen-audio'), screenAudioSrc: $('screen-audio-source'),
   sbProfBtn: $('sidebar-profile-btn'), sbAv: $('sidebar-avatar'), sbNick: $('sidebar-nick'), sbSub: $('sidebar-substatus'),
   btnMute: $('btn-mute'), btnDeafen: $('btn-deafen'), btnSettings: $('btn-settings'),
   headerChannelName: $('header-channel-name'),
@@ -904,6 +906,9 @@ function updateControlsUI() {
     els.btnScreenAudio.classList.toggle('hidden', !state.screenOn);
     els.btnScreenAudio.classList.toggle('active-on', state.screenOn && state.shareSystemAudio);
     els.btnScreenAudio.textContent = state.shareSystemAudio ? '🔊 Sistem Sesi: Açık' : '🔇 Sistem Sesi: Kapalı';
+  }
+  if (els.screenAudioSrc) {
+    els.screenAudioSrc.classList.toggle('hidden', !(isTauri && state.screenOn && state.shareSystemAudio));
   }
 
   const isConnecting = voiceConn.status === 'connecting';
@@ -2784,6 +2789,8 @@ function startWatchingStream(peerId) {
 
   const prevWatchId = state.watchingPeerId;
   if (prevWatchId && prevWatchId !== state.selfId) {
+    const prevPeer = state.voicePeers.get(prevWatchId) || state.members.get(prevWatchId);
+    if (prevPeer) prevPeer.usingScreenAudioRelay = false;
     audioEngine.setStreamVolume(prevWatchId, 0, true, false);
   }
 
@@ -2816,6 +2823,8 @@ function stopWatchingStream(notifyServer = true) {
   state.streamShowChat = false;
   closeAllContextMenus();
   if (prevWatchId && prevWatchId !== state.selfId) {
+    const prevPeer = state.voicePeers.get(prevWatchId) || state.members.get(prevWatchId);
+    if (prevPeer) prevPeer.usingScreenAudioRelay = false;
     audioEngine.setStreamVolume(prevWatchId, 0, true, false);
   }
   if (notifyServer && hadWatch) {
@@ -2925,6 +2934,39 @@ function renderStreamStage() {
   }
 }
 
+let lastAudioAppsRefreshAt = 0;
+async function refreshScreenAudioSources(force = false) {
+  if (!isTauri || !tauriInvoke || !els.screenAudioSrc) return;
+  const now = Date.now();
+  if (!force && now - lastAudioAppsRefreshAt < 1500) return;
+  lastAudioAppsRefreshAt = now;
+  const apps = await tauriInvoke('list_audio_apps').catch(() => []);
+  const sel = els.screenAudioSrc;
+  const prevPid = state.screenAudioTargetPid ? String(state.screenAudioTargetPid) : '';
+  sel.innerHTML = '';
+  const defOpt = document.createElement('option');
+  defOpt.value = '';
+  defOpt.textContent = '🔊 Tüm Sistem (ÇakmaDC Hariç)';
+  sel.appendChild(defOpt);
+  let matchedPrev = false;
+  if (Array.isArray(apps)) {
+    for (const a of apps) {
+      if (!a || !a.pid) continue;
+      const opt = document.createElement('option');
+      opt.value = String(a.pid);
+      opt.textContent = `${a.active ? '🎮' : '🔇'} Sadece: ${a.label || a.exe || a.pid}`;
+      sel.appendChild(opt);
+      if (String(a.pid) === prevPid) matchedPrev = true;
+    }
+  }
+  if (prevPid && matchedPrev) {
+    sel.value = prevPid;
+  } else {
+    sel.value = '';
+    if (prevPid) state.screenAudioTargetPid = null;
+  }
+}
+
 function stopSystemAudioCapture() {
   audioEngine.stopScreenAudioRelay();
   if (state.nativeSystemAudioRunning) {
@@ -2972,7 +3014,7 @@ function syncVideoRelaySender() {
       audioEngine.stopScreenAudioRelay();
       if (!state.nativeSystemAudioRunning) {
         state.nativeSystemAudioRunning = true;
-        tauriInvoke('start_system_audio_capture').catch(() => {
+        tauriInvoke('start_system_audio_capture', { targetPid: state.screenAudioTargetPid || null }).catch(() => {
           state.nativeSystemAudioRunning = false;
           // Fallback to WebView2 getDisplayMedia audio track if WASAPI failed
           if (state.localScreenStream && state.localScreenStream.getAudioTracks().length > 0) {
@@ -3643,6 +3685,7 @@ function handleIncomingBinary(ab) {
   if (isScreenAudio) {
     if (state.watchingPeerId !== peerId || 9 + idLen > ab.byteLength) return;
     // Always prioritize CDS1 (native WASAPI / relay) and mute direct WebRTC track to prevent silent WebView2 tracks or double audio!
+    peer.usingScreenAudioRelay = true;
     audioEngine.setDirectStreamMuted(peerId, true);
     const sr = new DataView(ab).getUint32(5 + idLen, true);
     const off = 9 + idLen;
@@ -3698,7 +3741,7 @@ function setupMesh() {
     if (p) p.screenAudioStream = stream;
     const pref = getStreamAudioPref(p || { id: peerId });
     audioEngine.attachStreamAudio(peerId, stream, pref.volume, pref.muted, state.watchingPeerId === peerId);
-    if (p && !p.p2pAudioFlowing) audioEngine.setDirectStreamMuted(peerId, true);
+    if (p && (!p.p2pAudioFlowing || p.usingScreenAudioRelay)) audioEngine.setDirectStreamMuted(peerId, true);
   };
   mesh.onRemoteScreenAudioEnded = (peerId) => {
     const p = state.voicePeers.get(peerId) || state.members.get(peerId);
@@ -3744,7 +3787,7 @@ function setupMesh() {
       p.p2pAudioFlowing = true;
       p.usingRelay = false;
       audioEngine.setDirectPeerMuted(peerId, false);
-      audioEngine.setDirectStreamMuted(peerId, false);
+      if (!p.usingScreenAudioRelay) audioEngine.setDirectStreamMuted(peerId, false);
       updateRelayState();
     }
     updatePingUI();
@@ -5280,6 +5323,7 @@ async function toggleScreenShare() {
     mesh?.setScreenStream(state.localScreenStream);
     sendSelfState();
     updateControlsUI();
+    if (isTauri && state.shareSystemAudio) refreshScreenAudioSources(true);
     syncVideoRelaySender();
     renderMembers();
     showToast(
@@ -5293,6 +5337,8 @@ async function toggleScreenShare() {
 
 function stopScreenShare() {
   stopSystemAudioCapture();
+  state.screenAudioTargetPid = null;
+  if (els.screenAudioSrc) els.screenAudioSrc.value = '';
   if (state.localScreenStream) {
     state.localScreenStream.getTracks().forEach((t) => t.stop());
     state.localScreenStream = null;
@@ -6700,6 +6746,13 @@ async function initDesktop() {
         updateReadProgressFromViewport();
       }
     });
+    tauriListen('system-audio-status', (ev) => {
+      const mode = ev?.payload?.mode;
+      if (mode === 'legacy' && !state.legacyAudioWarned) {
+        state.legacyAudioWarned = true;
+        showToast('Eski Windows sürümü: uygulama bazlı ses ayrımı desteklenmiyor, yankı önlemek için kulaklık önerilir', 'warn');
+      }
+    });
     tauriListen('system-audio-frame', (ev) => {
       if (!state.screenOn || !state.shareSystemAudio || state.streamWatcherCount <= 0) return;
       if (!ws || ws.readyState !== WebSocket.OPEN || ws.bufferedAmount >= 196608) return;
@@ -6991,8 +7044,27 @@ function bindEvents() {
     els.btnScreenAudio.addEventListener('click', () => {
       state.shareSystemAudio = !state.shareSystemAudio;
       updateControlsUI();
+      if (isTauri && state.screenOn && state.shareSystemAudio) refreshScreenAudioSources(true);
       syncVideoRelaySender();
       showToast(state.shareSystemAudio ? 'Yayın sistem sesi açıldı' : 'Yayın sistem sesi kapatıldı');
+    });
+  }
+  if (els.screenAudioSrc) {
+    els.screenAudioSrc.addEventListener('pointerdown', () => refreshScreenAudioSources(false));
+    els.screenAudioSrc.addEventListener('focus', () => refreshScreenAudioSources(false));
+    els.screenAudioSrc.addEventListener('change', () => {
+      const raw = els.screenAudioSrc.value;
+      state.screenAudioTargetPid = raw ? Number(raw) : null;
+      const optText = els.screenAudioSrc.options[els.screenAudioSrc.selectedIndex]?.textContent || '';
+      if (state.screenOn && state.shareSystemAudio && state.streamWatcherCount > 0) {
+        stopSystemAudioCapture();
+        syncVideoRelaySender();
+      }
+      showToast(
+        state.screenAudioTargetPid
+          ? `Yayın sesi: ${optText.replace(/^[🎮🔇]\s*/, '')}`
+          : 'Yayın sesi: Tüm sistem (ÇakmaDC hariç)'
+      );
     });
   }
   els.lightboxDl.addEventListener('click', (e) => {
