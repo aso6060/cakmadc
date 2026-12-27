@@ -1466,9 +1466,25 @@ fn set_global_ptt(code: Option<String>, watcher: State<'_, InputWatcher>) {
     cvar.notify_all();
 }
 
+fn parse_semver_tuple(v: &str) -> (u64, u64, u64) {
+    let clean = v.trim().trim_start_matches(['v', 'V']);
+    let mut parts = clean.split('.').map(|s| s.parse::<u64>().unwrap_or(0));
+    (
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+        parts.next().unwrap_or(0),
+    )
+}
+
 #[tauri::command]
-fn get_app_version() -> String {
-    env!("CARGO_PKG_VERSION").to_string()
+fn get_app_version(app: AppHandle) -> String {
+    let tauri_ver = app.package_info().version.to_string();
+    let cargo_ver = env!("CARGO_PKG_VERSION").to_string();
+    if parse_semver_tuple(&tauri_ver) >= parse_semver_tuple(&cargo_ver) {
+        tauri_ver
+    } else {
+        cargo_ver
+    }
 }
 
 #[tauri::command]
@@ -1666,6 +1682,92 @@ fn open_external_url(url: String) -> Result<(), String> {
     win_native::open_url_in_browser(trimmed)
 }
 
+#[cfg(windows)]
+fn spawn_windows_relaunch(
+    old_pid: u32,
+    exe_path: &std::path::Path,
+    old_path: Option<&std::path::Path>,
+    setup_path: Option<&std::path::Path>,
+) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+    let script_path = std::env::temp_dir().join(format!("cakmadc-relaunch-{old_pid}.ps1"));
+    let script_body = r#"$ErrorActionPreference = 'SilentlyContinue'
+$pidOld = [int]$env:CAKMADC_OLD_PID
+$exe = $env:CAKMADC_NEW_EXE
+$oldFile = $env:CAKMADC_OLD_EXE
+$setupExe = $env:CAKMADC_SETUP_EXE
+
+for ($i = 0; $i -lt 100; $i++) {
+  if (-not (Get-Process -Id $pidOld -ErrorAction SilentlyContinue)) { break }
+  Start-Sleep -Milliseconds 200
+}
+
+if ($setupExe -and (Test-Path -LiteralPath $setupExe)) {
+  $sp = Start-Process -FilePath $setupExe -ArgumentList '/S' -PassThru
+  if ($sp) { $null = $sp.WaitForExit(120000) }
+  Remove-Item -LiteralPath $setupExe -Force -ErrorAction SilentlyContinue
+}
+
+Start-Sleep -Milliseconds 600
+
+if ($oldFile -and (Test-Path -LiteralPath $oldFile)) {
+  for ($j = 0; $j -lt 12; $j++) {
+    try {
+      Remove-Item -LiteralPath $oldFile -Force -ErrorAction Stop
+      break
+    } catch {
+      Start-Sleep -Milliseconds 250
+    }
+  }
+}
+
+if ($exe -and (Test-Path -LiteralPath $exe)) {
+  $workDir = Split-Path -Parent $exe
+  Start-Process -FilePath $exe -ArgumentList '--after-update' -WorkingDirectory $workDir
+}
+
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force -ErrorAction SilentlyContinue
+"#;
+    let mut bytes = Vec::with_capacity(3 + script_body.len());
+    bytes.extend_from_slice(&[0xEF, 0xBB, 0xBF]);
+    bytes.extend_from_slice(script_body.as_bytes());
+    std::fs::write(&script_path, &bytes).map_err(|e| format!("Yeniden başlatma betiği yazılamadı: {e}"))?;
+
+    let mut helper = std::process::Command::new("powershell.exe");
+    helper
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-WindowStyle",
+            "Hidden",
+            "-File",
+        ])
+        .arg(&script_path)
+        .env("CAKMADC_OLD_PID", old_pid.to_string())
+        .env("CAKMADC_NEW_EXE", exe_path)
+        .env("CAKMADC_OLD_EXE", old_path.map(|p| p.as_os_str()).unwrap_or_default())
+        .env("CAKMADC_SETUP_EXE", setup_path.map(|p| p.as_os_str()).unwrap_or_default())
+        .creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
+
+    helper
+        .spawn()
+        .map_err(|e| format!("Güncelleme kuruldu ancak yeniden başlatılamadı: {e}"))?;
+    Ok(())
+}
+
+fn finish_update_exit(app: &AppHandle) {
+    app.exit(0);
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(900));
+        std::process::exit(0);
+    });
+}
+
 #[tauri::command]
 async fn install_update(app: AppHandle, download_url: String) -> Result<(), String> {
     let url = download_url.trim().to_string();
@@ -1676,6 +1778,7 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
         return Err("Geçersiz güncelleme bağlantısı".into());
     }
 
+    let exe_path = std::env::current_exe().map_err(|e| format!("Uygulama yolu alınamadı: {e}"))?;
     let is_setup_installer = url.to_ascii_lowercase().contains("setup");
     if is_setup_installer {
         let setup_path = std::env::temp_dir().join("CakmaDC-Setup-Update.exe");
@@ -1714,15 +1817,19 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
         .await
         .map_err(|e| format!("İndirme görevi hatası: {e}"))??;
 
-        std::process::Command::new(&setup_path)
-            .arg("/S")
-            .spawn()
-            .map_err(|e| format!("Güncelleme kurulumu başlatılamadı: {e}"))?;
-        app.exit(0);
+        #[cfg(windows)]
+        spawn_windows_relaunch(std::process::id(), &exe_path, None, Some(&setup_path))?;
+        #[cfg(not(windows))]
+        {
+            std::process::Command::new(&setup_path)
+                .arg("/S")
+                .spawn()
+                .map_err(|e| format!("Güncelleme kurulumu başlatılamadı: {e}"))?;
+        }
+        finish_update_exit(&app);
         return Ok(());
     }
 
-    let exe_path = std::env::current_exe().map_err(|e| format!("Uygulama yolu alınamadı: {e}"))?;
     let mut new_os = exe_path.as_os_str().to_os_string();
     new_os.push(".new");
     let new_path = PathBuf::from(new_os);
@@ -1780,31 +1887,7 @@ async fn install_update(app: AppHandle, download_url: String) -> Result<(), Stri
     }
 
     #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
-        let old_pid = std::process::id();
-        let script = r#"
-$pidOld = [int]$env:CAKMADC_OLD_PID
-$exe = $env:CAKMADC_NEW_EXE
-$oldFile = $env:CAKMADC_OLD_EXE
-try { Wait-Process -Id $pidOld -Timeout 15 -ErrorAction SilentlyContinue } catch {}
-Start-Sleep -Milliseconds 700
-try { if (Test-Path -LiteralPath $oldFile) { Remove-Item -LiteralPath $oldFile -Force -ErrorAction SilentlyContinue } } catch {}
-Start-Process -FilePath $exe -ArgumentList '--after-update'
-"#;
-        let mut helper = std::process::Command::new("powershell.exe");
-        helper
-            .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", script])
-            .env("CAKMADC_OLD_PID", old_pid.to_string())
-            .env("CAKMADC_NEW_EXE", &exe_path)
-            .env("CAKMADC_OLD_EXE", &old_path)
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS);
-        if let Err(e) = helper.spawn() {
-            return Err(format!("Güncelleme kuruldu ancak yeniden başlatılamadı: {e}"));
-        }
-    }
+    spawn_windows_relaunch(std::process::id(), &exe_path, Some(&old_path), None)?;
     #[cfg(not(windows))]
     {
         let mut restart = std::process::Command::new(&exe_path);
@@ -1814,7 +1897,7 @@ Start-Process -FilePath $exe -ArgumentList '--after-update'
         }
     }
 
-    app.exit(0);
+    finish_update_exit(&app);
     Ok(())
 }
 
@@ -1825,7 +1908,7 @@ pub fn run() {
 
     let mut bound = StdTcpListener::bind(SINGLE_INSTANCE_ADDR);
     if bound.is_err() && after_update {
-        for _ in 0..25 {
+        for _ in 0..50 {
             std::thread::sleep(std::time::Duration::from_millis(200));
             bound = StdTcpListener::bind(SINGLE_INSTANCE_ADDR);
             if bound.is_ok() {
@@ -2006,6 +2089,9 @@ pub fn run() {
                         _ => {}
                     }
                 });
+            }
+            if after_update {
+                bring_to_front(app.handle());
             }
             win_native::trim_working_set();
             win_native::set_voice_tree_priority(false);

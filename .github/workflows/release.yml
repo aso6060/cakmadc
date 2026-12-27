@@ -33,6 +33,22 @@ jobs:
         with:
           node-version: 22
 
+      - name: Sync release tag version into Cargo.toml, tauri.conf.json, and package.json
+        shell: pwsh
+        run: |
+          $rawTag = "${{ inputs.tag || github.ref_name }}"
+          $ver = $rawTag -replace '^[vV]', ''
+          if ($ver -match '^\d+\.\d+\.\d+') {
+            Write-Host "Syncing version $ver into manifests..."
+            (Get-Content "src-tauri/Cargo.toml" -Raw) -replace '(?m)^version\s*=\s*"[^"]+"', "version = `"$ver`"" | Set-Content "src-tauri/Cargo.toml" -NoNewline
+            $tconf = Get-Content "src-tauri/tauri.conf.json" -Raw | ConvertFrom-Json
+            $tconf.version = $ver
+            $tconf | ConvertTo-Json -Depth 20 | Set-Content "src-tauri/tauri.conf.json"
+            $pkg = Get-Content "package.json" -Raw | ConvertFrom-Json
+            $pkg.version = $ver
+            $pkg | ConvertTo-Json -Depth 20 | Set-Content "package.json"
+          }
+
       - name: Build ÇakmaDC Setup Installer (Tauri NSIS)
         shell: pwsh
         run: |

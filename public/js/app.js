@@ -7977,15 +7977,18 @@ async function checkForAppUpdate(manual = false) {
       };
       if (statusEl) statusEl.textContent = `Yeni sürüm bulundu: v${remoteVer} (Mevcut: v${currentAppVersion})`;
       if (btnCheck) btnCheck.textContent = `v${remoteVer} Kur`;
+      const dismissedVer = (() => { try { return sessionStorage.getItem('cakmadc_dismissed_update') || ''; } catch { return ''; } })();
       const banner = document.getElementById('update-banner');
       const bTitle = document.getElementById('update-banner-title');
       const bNotes = document.getElementById('update-banner-notes');
       if (bTitle) bTitle.textContent = `Yeni sürüm hazır: v${remoteVer}`;
       if (bNotes) bNotes.textContent = pendingUpdateInfo.notes;
-      if (banner) banner.classList.remove('hidden');
+      if (banner && (manual || dismissedVer !== remoteVer)) banner.classList.remove('hidden');
       if (manual) showToast(`Yeni sürüm hazır: v${remoteVer}`, 'success');
     } else {
       pendingUpdateInfo = null;
+      const banner = document.getElementById('update-banner');
+      if (banner) banner.classList.add('hidden');
       if (statusEl) statusEl.textContent = `Güncel sürümü kullanıyorsun (v${currentAppVersion})`;
       if (btnCheck) btnCheck.textContent = 'Güncelleme Denetle';
       if (manual) showToast(`ÇakmaDC zaten güncel (v${currentAppVersion})`, 'success');
@@ -8049,7 +8052,12 @@ async function initAutoUpdater() {
     });
   }
   if (btnNow) btnNow.addEventListener('click', () => runAppUpdateInstall());
-  if (btnLater) btnLater.addEventListener('click', () => banner?.classList.add('hidden'));
+  if (btnLater) btnLater.addEventListener('click', () => {
+    banner?.classList.add('hidden');
+    if (pendingUpdateInfo?.version) {
+      try { sessionStorage.setItem('cakmadc_dismissed_update', pendingUpdateInfo.version); } catch {}
+    }
+  });
 
   // Açılıştan 5 sn sonra sessizce kontrol et, ardından her 30 dakikada bir tekrar kontrol et
   setTimeout(() => checkForAppUpdate(false), 5000);
